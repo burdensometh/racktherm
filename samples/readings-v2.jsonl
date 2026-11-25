@@ -1,0 +1,12 @@
+{"version":2,"sensor_id":"a-low-in","sequence":1,"event_time_s":10,"received_time_s":12,"temperature_c":24.0,"quality":"good","calibration_version":2,"source_id":"collector-a"}
+{"version":2,"sensor_id":"a-low-out","sequence":1,"event_time_s":10,"received_time_s":12,"temperature_c":34.0,"quality":"good","calibration_version":1,"source_id":"collector-a"}
+{"version":2,"sensor_id":"a-high-in","sequence":1,"event_time_s":10,"received_time_s":14,"temperature_c":27.0,"quality":"good","calibration_version":3,"source_id":"collector-a"}
+{"version":2,"sensor_id":"a-high-out","sequence":1,"event_time_s":10,"received_time_s":14,"temperature_c":39.0,"quality":"good","calibration_version":1,"source_id":"collector-a"}
+{"version":2,"sensor_id":"b-low-in","sequence":1,"event_time_s":10,"received_time_s":11,"temperature_c":24.5,"quality":"good","calibration_version":1,"source_id":"collector-b"}
+{"version":2,"sensor_id":"b-low-out","sequence":1,"event_time_s":10,"received_time_s":11,"temperature_c":33.0,"quality":"good","calibration_version":2,"source_id":"collector-b"}
+{"version":2,"sensor_id":"a-low-in","sequence":2,"event_time_s":50,"received_time_s":52,"temperature_c":25.0,"quality":"good","calibration_version":2,"source_id":"collector-a"}
+{"version":2,"sensor_id":"a-low-out","sequence":2,"event_time_s":50,"received_time_s":52,"temperature_c":35.0,"quality":"good","calibration_version":1,"source_id":"collector-a"}
+{"version":2,"sensor_id":"a-high-in","sequence":2,"event_time_s":50,"received_time_s":55,"temperature_c":28.0,"quality":"suspect","calibration_version":3,"source_id":"collector-a"}
+{"version":2,"sensor_id":"a-high-out","sequence":2,"event_time_s":50,"received_time_s":55,"temperature_c":40.0,"quality":"good","calibration_version":1,"source_id":"collector-a"}
+{"version":2,"sensor_id":"b-low-in","sequence":2,"event_time_s":50,"received_time_s":51,"temperature_c":25.0,"quality":"good","calibration_version":1,"source_id":"collector-b"}
+{"version":2,"sensor_id":"b-low-out","sequence":2,"event_time_s":50,"received_time_s":51,"temperature_c":33.5,"quality":"good","calibration_version":2,"source_id":"collector-b"}

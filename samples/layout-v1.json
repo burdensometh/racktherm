@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "sensors": [
+    {"sensor_id":"a-low-in","type":"inlet","rack":"rack-a","rack_unit":5,"face":"front","offset_milli_c":100,"calibration_revision":2},
+    {"sensor_id":"a-low-out","type":"outlet","rack":"rack-a","rack_unit":6,"face":"rear","offset_milli_c":0,"calibration_revision":1},
+    {"sensor_id":"a-high-in","type":"inlet","rack":"rack-a","rack_unit":30,"face":"front","offset_milli_c":-100,"calibration_revision":3},
+    {"sensor_id":"a-high-out","type":"outlet","rack":"rack-a","rack_unit":31,"face":"rear","offset_milli_c":0,"calibration_revision":1},
+    {"sensor_id":"b-low-in","type":"inlet","rack":"rack-b","rack_unit":8,"face":"front","offset_milli_c":0,"calibration_revision":1},
+    {"sensor_id":"b-low-out","type":"outlet","rack":"rack-b","rack_unit":9,"face":"rear","offset_milli_c":200,"calibration_revision":2}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "seed": 99100,
+  "regions": 120,
+  "steps": 10000,
+  "candidate_levels": [0.2,0.4,0.6,0.8,1.0],
+  "description": "Deterministic planner and forward-model workload. Correctness is checked separately on the three-region exhaustive fixture."
+}
