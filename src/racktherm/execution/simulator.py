@@ -1,8 +1,24 @@
-"""Offline plan execution with idempotency and controlled partial failure."""
+"""Offline plan execution with idempotency and controlled partial failure.
+
+The executor owns the execution state machine: plan validation against the
+topology and the current simulated airflow, bounded step application and
+PARTIAL/APPLIED/REJECTED decisions.  The durable association between a plan,
+its committed partial actions and its receipts is owned by an
+:class:`~racktherm.execution.store.ExecutionStore`; the executor never keeps a
+parallel plan/receipt dictionary and never writes the journal itself.
+
+``fail_after`` is a documented simulation control: after that many *new*
+actions have been committed, execution emits a partial receipt.  It does not
+throw away already-applied effects, allowing recovery semantics to be
+exercised without controlling physical hardware.  When the store is a
+:class:`~racktherm.execution.store.FileExecutionStore`, reopening the executor
+rebuilds airflow and version from the commit log and ``resume`` skips every
+action whose record is already committed.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 from threading import RLock
 from typing import Mapping
@@ -18,43 +34,54 @@ from racktherm.model import (
 )
 from racktherm.topology.graph import TopologySnapshot
 
+from .store import ExecutionStore
+
 
 @dataclass(frozen=True, slots=True)
 class ExecutionConfig:
     max_step: float = 0.2
     allow_partial_resume: bool = True
+    # Optional wall-free logical expiry for published plans.  When set, an
+    # execute/resume whose ``now_s`` is past ``created_at_s + plan_ttl_s``
+    # is rejected as expired (a terminal receipt is still memoized).  ``None``
+    # keeps the original state-version staleness rules only.
+    plan_ttl_s: float | None = None
 
     def __post_init__(self) -> None:
         if not 0 < self.max_step <= 1:
             raise RackThermError("execution max_step must lie in (0, 1]")
+        if self.plan_ttl_s is not None and self.plan_ttl_s < 0:
+            raise RackThermError("plan_ttl_s cannot be negative")
 
 
 @dataclass(slots=True)
 class SimulationState:
+    """The deterministic simulated equipment state.
+
+    This is the executor's only mutable effect state.  The plan/action/receipt
+    association lives in the :class:`ExecutionStore`, so this object is
+    reconstructible from the store's commit log after a process restart.
+    """
+
     topology_version: int
     version: int
     airflow: dict[str, float]
-    applied_plans: dict[str, Receipt] = field(default_factory=dict)
-    inflight_plans: dict[str, tuple[AppliedAction, ...]] = field(default_factory=dict)
 
     def copy_airflow(self) -> Mapping[str, float]:
         return dict(sorted(self.airflow.items()))
 
 
 class SimulationExecutor:
-    """Execute plan actions against a local state machine only.
-
-    ``fail_after`` is a documented simulation control: after that many new
-    actions have been applied, execution emits a partial receipt.  It does not
-    throw away already-applied effects, allowing recovery semantics to be
-    exercised without controlling physical hardware.
-    """
+    """Execute plan actions against a local state machine only."""
 
     def __init__(
         self,
         snapshot: TopologySnapshot,
         initial_airflow: Mapping[str, float] | None = None,
         config: ExecutionConfig | None = None,
+        *,
+        store: ExecutionStore | None = None,
+        journal: ExecutionStore | None = None,
     ) -> None:
         self.snapshot = snapshot
         self.config = config or ExecutionConfig()
@@ -67,63 +94,72 @@ class SimulationExecutor:
             region = snapshot.regions[region_id]
             if not region.min_airflow <= value <= region.max_airflow:
                 raise RackThermError(f"initial airflow outside bounds: {region_id}")
-        self.state = SimulationState(snapshot.version, 0, initial)
+        # The store is the single owner of plan/action/receipt identity.  A
+        # fresh in-memory store preserves the historical standalone behavior;
+        # a file-backed store replays prior commits into the restored state.
+        if store is not None and journal is not None:
+            raise RackThermError("pass either store or journal, not both")
+        self.store = store if store is not None else (journal if journal is not None else ExecutionStore())
+        # Record the lineage's baseline once; on reopen the journaled
+        # checkpoint restores the original initial airflow even if the new
+        # process constructs the executor with different defaults.
+        self.store.commit_initial_state(initial, snapshot.version)
+        restored_airflow, restored_version = self.store.rebuild_state(initial)
+        self.state = SimulationState(snapshot.version, restored_version, restored_airflow)
         self._lock = RLock()
 
     def execute(self, plan: Plan, *, now_s: float, fail_after: int | None = None) -> Receipt:
         with self._lock:
-            previous_receipt = self.state.applied_plans.get(plan.plan_id)
+            previous_receipt = self.store.terminal_receipt(plan.plan_id)
             if previous_receipt is not None:
-                return Receipt(
-                    receipt_id=previous_receipt.receipt_id,
-                    plan_id=previous_receipt.plan_id,
-                    status=previous_receipt.status,
-                    state_version_before=previous_receipt.state_version_before,
-                    state_version_after=previous_receipt.state_version_after,
-                    applied=previous_receipt.applied,
-                    rejected_reason=previous_receipt.rejected_reason,
-                    idempotent_replay=True,
-                    completed_at_s=now_s,
-                )
-            rejection = self._validate_plan(plan)
+                return self._replay_copy(previous_receipt, now_s)
+            rejection = self._validate_plan(plan, now_s)
             if rejection:
-                receipt = self._receipt(plan, PlanStatus.REJECTED, self.state.version, self.state.version, (), now_s, rejection)
-                self.state.applied_plans[plan.plan_id] = receipt
+                receipt = self._receipt(
+                    plan, PlanStatus.REJECTED, self.state.version, self.state.version,
+                    (), now_s, rejection,
+                )
+                self.store.commit_receipt(receipt)
                 return receipt
             if fail_after is not None and fail_after < 0:
                 raise RackThermError("fail_after cannot be negative")
             before_version = self.state.version
-            already = self.state.inflight_plans.get(plan.plan_id, ())
+            already = self.store.applied_actions(plan.plan_id)
             already_regions = {item.action.region_id for item in already}
             applied = list(already)
             new_count = 0
             for action in plan.actions:
                 if action.region_id in already_regions:
+                    # Committed in an earlier submission/process: never redo.
                     continue
                 if fail_after is not None and new_count >= fail_after:
                     break
-                self._apply_action(action, plan)
-                applied.append(AppliedAction(action, now_s, len(applied)))
+                ordinal = len(applied)
+                applied_action = AppliedAction(action, now_s, ordinal)
+                # Commit the partial action identity before touching the
+                # derived airflow state: a crash between the two leaves the
+                # effect recoverable from the commit log on reopen.
+                self.store.commit_action(plan.plan_id, applied_action)
+                self._apply_action(action)
+                applied.append(applied_action)
                 new_count += 1
             self.state.version += new_count
             complete = len(applied) == len(plan.actions)
             if complete:
-                self.state.inflight_plans.pop(plan.plan_id, None)
                 status = PlanStatus.APPLIED
+                reason = None
             else:
-                self.state.inflight_plans[plan.plan_id] = tuple(applied)
                 status = PlanStatus.PARTIAL
+                reason = "controlled interruption after partial application"
             receipt = self._receipt(
-                plan, status, before_version, self.state.version, tuple(applied), now_s,
-                None if complete else "controlled interruption after partial application",
+                plan, status, before_version, self.state.version, tuple(applied), now_s, reason,
             )
-            if complete:
-                self.state.applied_plans[plan.plan_id] = receipt
+            self.store.commit_receipt(receipt)
             return receipt
 
     def resume(self, plan: Plan, *, now_s: float) -> Receipt:
         with self._lock:
-            if plan.plan_id not in self.state.inflight_plans:
+            if not self.store.applied_actions(plan.plan_id):
                 return self.execute(plan, now_s=now_s)
             if not self.config.allow_partial_resume:
                 raise RackThermError("partial resume is disabled")
@@ -157,23 +193,45 @@ class SimulationExecutor:
                 self.state.airflow[action.region_id] = baseline
                 reversed_actions.append(AppliedAction(reverse, now_s, ordinal))
             self.state.version += len(reversed_actions)
-            self.state.inflight_plans.pop(plan.plan_id, None)
-            self.state.applied_plans.pop(plan.plan_id, None)
-            return self._receipt(
+            rollback_receipt = self._receipt(
                 plan, PlanStatus.ROLLED_BACK, before_version, self.state.version,
                 tuple(reversed_actions), now_s, None,
             )
+            # Committing the rollback receipt clears the plan's terminal
+            # outcome and live progress in the store reduction; the reverse
+            # effects are also replayed from this event after a restart.
+            self.store.commit_receipt(rollback_receipt)
+            return rollback_receipt
 
-    def _validate_plan(self, plan: Plan) -> str | None:
+    # -- internals ----------------------------------------------------------
+
+    @staticmethod
+    def _replay_copy(previous: Receipt, now_s: float) -> Receipt:
+        return Receipt(
+            receipt_id=previous.receipt_id,
+            plan_id=previous.plan_id,
+            status=previous.status,
+            state_version_before=previous.state_version_before,
+            state_version_after=previous.state_version_after,
+            applied=previous.applied,
+            rejected_reason=previous.rejected_reason,
+            idempotent_replay=True,
+            completed_at_s=now_s,
+        )
+
+    def _validate_plan(self, plan: Plan, now_s: float) -> str | None:
+        if self.config.plan_ttl_s is not None and (
+            now_s > plan.created_at_s + self.config.plan_ttl_s + 1e-12
+        ):
+            return f"plan expired after {self.config.plan_ttl_s:g}s"
         if not plan.feasible:
             return "infeasible plan cannot execute"
         if plan.topology_version != self.state.topology_version:
             return "plan topology version is stale"
-        if plan.based_on_state_version != self.state.version and plan.plan_id not in self.state.inflight_plans:
+        progress = self.store.applied_actions(plan.plan_id)
+        inflight_regions = {item.action.region_id for item in progress}
+        if plan.based_on_state_version != self.state.version and not progress:
             return "plan was based on a stale execution state"
-        inflight_regions = {
-            item.action.region_id for item in self.state.inflight_plans.get(plan.plan_id, ())
-        }
         for action in plan.actions:
             region = self.snapshot.regions.get(action.region_id)
             if region is None:
@@ -202,7 +260,7 @@ class SimulationExecutor:
                 return False
         return True
 
-    def _apply_action(self, action: Action, plan: Plan) -> None:
+    def _apply_action(self, action: Action) -> None:
         current = self.state.airflow[action.region_id]
         if not math.isclose(current, action.before, abs_tol=1e-12):
             raise RackThermError(f"state changed while applying plan: {action.region_id}")

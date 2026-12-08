@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .estimation import Estimator, EstimatorConfig
-from .execution import ExecutionConfig, SimulationExecutor
+from .execution import ExecutionConfig, ExecutionStore, FileExecutionStore, SimulationExecutor
 from .model import Channel, Estimate, Observation, Plan, RackThermError, Receipt, Region, VerificationReport, to_dict
 from .policy import AirflowPlanner, PlannerConfig
 from .sensing import ObservationJournal, SensorRegistry, decode_layout, decode_observation
@@ -61,7 +61,23 @@ class WorkflowResult:
 
 
 class RackThermService:
-    """In-memory product service with explicit state boundaries."""
+    """Product service with explicit plan/execution state boundaries.
+
+    The service is the owner of a use-case submission (estimate, publish a
+    plan, execute/resume, verify).  Plan publication, partial action records
+    and receipts are owned by a single :class:`ExecutionStore` shared with the
+    executor:
+
+    * with no ``store``/``state_dir`` the store is an in-memory dictionary
+      backed log — the historical calling convention, unchanged;
+    * with ``state_dir`` the store is a fsync'd JSONL journal that survives
+      process exit; constructing another service against the same directory
+      reopens every plan and receipt and restores execution state, so
+      :meth:`resume` never re-applies committed actions;
+    * with ``store`` a caller supplies their own (possibly file-backed)
+      store, which is then the single association owner for both service and
+      executor.
+    """
 
     def __init__(
         self,
@@ -74,6 +90,10 @@ class RackThermService:
         planner_config: PlannerConfig | None = None,
         execution_config: ExecutionConfig | None = None,
         forward_config: ForwardConfig | None = None,
+        store: ExecutionStore | None = None,
+        journal: ExecutionStore | None = None,
+        state_dir: str | Path | None = None,
+        plan_ttl_s: float | None = None,
     ) -> None:
         self.snapshot = snapshot
         self.registry = registry
@@ -81,11 +101,28 @@ class RackThermService:
         self.projection = ProjectionIndex(snapshot, registry)
         self.estimator = Estimator(snapshot, estimator_config)
         self.planner = AirflowPlanner(snapshot, planner_config)
-        self.executor = SimulationExecutor(snapshot, initial_airflow, execution_config)
+        if store is not None and journal is not None:
+            raise RackThermError("pass either store or journal, not both")
+        if state_dir is not None and (store is not None or journal is not None):
+            raise RackThermError("pass state_dir or a store/journal, not both")
+        if state_dir is not None:
+            self.store = FileExecutionStore.open(state_dir)
+        elif store is not None:
+            self.store = store
+        elif journal is not None:
+            # ``journal`` is the vocabulary alias for the shared execution store.
+            self.store = journal
+        else:
+            self.store = ExecutionStore()
+        if plan_ttl_s is not None:
+            execution_config = replace(
+                execution_config or ExecutionConfig(), plan_ttl_s=plan_ttl_s
+            )
+        self.executor = SimulationExecutor(
+            snapshot, initial_airflow, execution_config, store=self.store
+        )
         self.verifier = ForwardVerifier(snapshot, forward_config)
         self._last_estimates: tuple[Estimate, ...] = ()
-        self._plans: dict[str, Plan] = {}
-        self._receipts: dict[str, Receipt] = {}
 
     @classmethod
     def from_documents(
@@ -123,41 +160,57 @@ class RackThermService:
             state_version=self.executor.state.version,
             created_at_s=now_s,
         )
-        self._plans[plan.plan_id] = plan
-        return plan
+        # Publication commits the plan identity in the shared store; the
+        # returned object is the store's canonical record.
+        return self.store.publish_plan(plan)
 
     def execute(self, plan_id: str, *, now_s: float, fail_after: int | None = None) -> Receipt:
-        try:
-            plan = self._plans[plan_id]
-        except KeyError as exc:
-            raise RackThermError(f"unknown plan: {plan_id}") from exc
+        plan = self._require_plan(plan_id)
         receipt = self.executor.execute(plan, now_s=now_s, fail_after=fail_after)
-        self._receipts[receipt.receipt_id] = receipt
         feedback = {item.action.region_id: item.action.delta for item in receipt.applied}
         if feedback:
+            # The estimator deduplicates feedback by receipt identity, so an
+            # idempotent replay never nudges the prior state twice.
             self.estimator.apply_execution_feedback(receipt.receipt_id, feedback)
         return receipt
 
     def resume(self, plan_id: str, *, now_s: float) -> Receipt:
-        try:
-            plan = self._plans[plan_id]
-        except KeyError as exc:
-            raise RackThermError(f"unknown plan: {plan_id}") from exc
-        receipt = self.executor.resume(plan, now_s=now_s)
-        self._receipts[receipt.receipt_id] = receipt
-        return receipt
+        plan = self._require_plan(plan_id)
+        return self.executor.resume(plan, now_s=now_s)
+
+    def recover(self, plan_id: str, *, now_s: float) -> Receipt:
+        """Reopen-aware recovery entry point; identical to :meth:`resume`.
+
+        After a process restart a service opened against the same
+        ``state_dir`` already has the plan, committed partial actions and
+        receipts reloaded; this call continues the submission without
+        re-applying committed actions.
+        """
+        return self.resume(plan_id, now_s=now_s)
 
     def verify(self, plan_id: str, receipt_id: str, *, now_s: float) -> VerificationReport:
-        try:
-            plan = self._plans[plan_id]
-            receipt = self._receipts[receipt_id]
-        except KeyError as exc:
-            raise RackThermError(f"unknown plan or receipt: {exc.args[0]}") from exc
+        plan = self.store.get_plan(plan_id)
+        receipt = self.store.get_receipt(receipt_id)
+        if plan is None or receipt is None:
+            missing = plan_id if plan is None else receipt_id
+            raise RackThermError(f"unknown plan or receipt: {missing}")
         if not self._last_estimates:
             raise RackThermError("verification requires the plan's estimate window")
         return self.verifier.verify(
             self._last_estimates, plan, receipt, self.executor.state.copy_airflow(), now_s=now_s
         )
+
+    def _require_plan(self, plan_id: str) -> Plan:
+        plan = self.store.get_plan(plan_id)
+        if plan is None:
+            raise RackThermError(f"unknown plan: {plan_id}")
+        return plan
+
+    def stored_plan(self, plan_id: str) -> Plan | None:
+        return self.store.get_plan(plan_id)
+
+    def stored_receipt(self, receipt_id: str) -> Receipt | None:
+        return self.store.get_receipt(receipt_id)
 
     def run_window(
         self,
@@ -184,7 +237,18 @@ class RackThermService:
             "estimate_revision": self.estimator.revision,
             "execution_state_version": self.executor.state.version,
             "airflow": self.executor.state.copy_airflow(),
+            "store": {
+                "kind": self.store.kind,
+                "plans": len(self.store.plans()),
+                "events": len(self.store),
+            },
         }
+
+    def close(self) -> None:
+        """Release any file-backed store handles (in-memory stores are no-ops)."""
+        close = getattr(self.store, "close", None)
+        if callable(close):
+            close()
 
 
 def load_json(path: str | Path) -> Any:
