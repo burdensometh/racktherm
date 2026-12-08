@@ -45,6 +45,43 @@ class VerificationStatus(str, Enum):
     INDETERMINATE = "indeterminate"
 
 
+class RampStatus(str, Enum):
+    """Lifecycle of a recoverable multi-step ramp.
+
+    The normal lifecycle values reuse the :class:`PlanStatus` strings so a
+    ramp receipt compares equal to the execution vocabulary (for example
+    ``RampStatus.COMPLETED == PlanStatus.APPLIED``).  ``STOPPED`` marks a
+    safety halt (thermal deterioration or a failed between-step recheck)
+    that is not a controlled interruption and is not yet rolled back.
+    """
+
+    PENDING = "pending"
+    RUNNING = "running"
+    PARTIAL = "partial"
+    INTERRUPTED = "partial"  # alias of PARTIAL
+    COMPLETED = "applied"
+    APPLIED = "applied"  # alias of COMPLETED
+    DONE = "applied"  # alias of COMPLETED
+    STOPPED = "stopped"
+    ABORTED = "stopped"  # alias of STOPPED
+    FAILED = "stopped"  # alias of STOPPED
+    ROLLED_BACK = "rolled_back"
+    REJECTED = "rejected"
+
+    @property
+    def terminal(self) -> bool:
+        return self in {
+            RampStatus.COMPLETED,
+            RampStatus.STOPPED,
+            RampStatus.ROLLED_BACK,
+            RampStatus.REJECTED,
+        }
+
+    @property
+    def resumable(self) -> bool:
+        return self in {RampStatus.PARTIAL, RampStatus.RUNNING}
+
+
 def require_finite(name: str, value: float) -> float:
     if not math.isfinite(value):
         raise RackThermError(f"{name} must be finite")
@@ -301,6 +338,159 @@ class VerificationReport:
     @property
     def failures(self) -> tuple[ConstraintResult, ...]:
         return tuple(item for item in self.constraints if not item.passed)
+
+
+@dataclass(frozen=True, slots=True)
+class RampStep:
+    """One rate-limited transition in a ramp schedule.
+
+    A ramp step moves exactly one region from one waypoint to the next;
+    ``round_index`` groups the synchronized waypoint layer across regions
+    for callers that think in coordinated ramp rounds.
+    """
+
+    ordinal: int
+    round_index: int
+    action: Action
+
+    def __post_init__(self) -> None:
+        if self.ordinal < 0 or self.round_index < 0:
+            raise RackThermError("ramp step ordinals must be non-negative")
+        if self.round_index > self.ordinal:
+            raise RackThermError("ramp round index cannot exceed its ordinal")
+
+
+@dataclass(frozen=True, slots=True)
+class RampPlan:
+    """Deterministic decomposition of a destination plan into ramp steps.
+
+    The schedule is a flat, ordered sequence of :class:`RampStep` items;
+    every step's action delta is at most ``max_step``.  The plan is pure
+    data: topology/channel re-validation happens again at execution time
+    against the live topology, because the contract can change between
+    steps.
+    """
+
+    ramp_id: str
+    target_plan_id: str
+    topology_version: int
+    estimate_revision: int
+    max_step: float
+    created_at_s: float
+    steps: tuple[RampStep, ...]
+    baseline_airflow: Mapping[str, float]
+    objective: float = 0.0
+    feasible: bool = True
+    violations: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.ramp_id or not self.target_plan_id:
+            raise RackThermError("ramp identity and target plan are required")
+        require_finite("created_at_s", self.created_at_s)
+        require_finite("objective", self.objective)
+        require_finite("max_step", self.max_step)
+        if not 0 < self.max_step <= 1:
+            raise RackThermError("ramp max_step must lie in (0, 1]")
+        ordinals = [step.ordinal for step in self.steps]
+        if ordinals != list(range(len(self.steps))):
+            raise RackThermError("ramp step ordinals must be contiguous and ordered")
+        for step in self.steps:
+            if abs(step.action.after - step.action.before) > self.max_step + 1e-12:
+                raise RackThermError(
+                    f"ramp step {step.ordinal} for {step.action.region_id} exceeds max_step"
+                )
+
+    @property
+    def total_steps(self) -> int:
+        return len(self.steps)
+
+    @property
+    def rounds(self) -> tuple[tuple[RampStep, ...], ...]:
+        grouped: dict[int, list[RampStep]] = {}
+        for step in self.steps:
+            grouped.setdefault(step.round_index, []).append(step)
+        return tuple(tuple(grouped[key]) for key in sorted(grouped))
+
+    def region_steps(self, region_id: str) -> tuple[RampStep, ...]:
+        return tuple(step for step in self.steps if step.action.region_id == region_id)
+
+
+# Naming aliases for callers that use schedule wording.
+RampSchedule = RampPlan
+
+
+@dataclass(frozen=True, slots=True)
+class AppliedRampStep:
+    """Evidence that one ramp step was committed."""
+
+    ordinal: int
+    step: RampStep
+    receipt_id: str
+    applied_at_s: float
+
+
+@dataclass(frozen=True, slots=True)
+class RampReceipt:
+    """Result of a ramp run (or the current state of a resumable run).
+
+    Identity is deterministic over the ramp identity, lifecycle status and
+    committed step evidence; replaying a terminal run returns the same
+    ``receipt_id`` with ``idempotent_replay=True`` and does not re-apply
+    any step.
+    """
+
+    receipt_id: str
+    ramp_id: str
+    target_plan_id: str
+    status: RampStatus
+    state_version_before: int
+    state_version_after: int
+    applied: tuple[AppliedRampStep, ...]
+    total_steps: int
+    stop_reason: str | None = None
+    idempotent_replay: bool = False
+    completed_at_s: float = 0.0
+    rollback: Plan | None = None
+    rollback_receipt: Receipt | None = None
+    receipts: tuple[Receipt, ...] = ()
+
+    @property
+    def committed_steps(self) -> int:
+        return len(self.applied)
+
+    @property
+    def completed_steps(self) -> int:
+        """Alias for :attr:`committed_steps` (steps durably committed)."""
+        return len(self.applied)
+
+    @property
+    def applied_steps(self) -> tuple[AppliedRampStep, ...]:
+        """Alias for :attr:`applied`."""
+        return self.applied
+
+    @property
+    def remaining_steps(self) -> int:
+        return max(0, self.total_steps - len(self.applied))
+
+    @property
+    def applied_region_ids(self) -> tuple[str, ...]:
+        result: list[str] = []
+        for item in self.applied:
+            region_id = item.step.action.region_id
+            if region_id not in result:
+                result.append(region_id)
+        return tuple(result)
+
+    @property
+    def plan_status(self) -> PlanStatus:
+        """Map the ramp lifecycle onto the execution receipt vocabulary."""
+        mapping = {
+            RampStatus.COMPLETED: PlanStatus.APPLIED,
+            RampStatus.PARTIAL: PlanStatus.PARTIAL,
+            RampStatus.ROLLED_BACK: PlanStatus.ROLLED_BACK,
+            RampStatus.REJECTED: PlanStatus.REJECTED,
+        }
+        return mapping.get(self.status, PlanStatus.PARTIAL)
 
 
 def to_dict(value: Any) -> Any:

@@ -129,6 +129,90 @@ class SimulationExecutor:
                 raise RackThermError("partial resume is disabled")
             return self.execute(plan, now_s=now_s, fail_after=None)
 
+    # ------------------------------------------------------------ ramp facade
+    def _ramp_manager(self):
+        """Lazily create the shared :class:`RampExecutor` wrapping this state.
+
+        The import is local to avoid an import cycle between the simulator and
+        the ramp orchestration module.
+        """
+        manager = getattr(self, "_racktherm_ramp_manager", None)
+        if manager is None:
+            from racktherm.execution.ramp import RampExecutor
+            from racktherm.policy.ramp import RampConfig
+
+            manager = RampExecutor(
+                self.snapshot,
+                config=RampConfig(max_step=self.config.max_step),
+                executor=self,
+            )
+            self._racktherm_ramp_manager = manager
+        return manager
+
+    def plan_ramp(self, plan: Plan):
+        """Decompose a destination plan into a recoverable multi-step ramp."""
+        return self._ramp_manager().plan(plan)
+
+    def execute_ramp(
+        self,
+        plan: Plan,
+        *,
+        now_s: float,
+        fail_after: int | None = None,
+        fail_after_steps: int | None = None,
+        thermal_guard=None,
+        temperature_probe=None,
+    ):
+        """Run a destination plan as a recoverable rate-limited ramp.
+
+        Accepts either a destination :class:`Plan` (decomposed automatically)
+        or a pre-built ``RampPlan``.  See
+        :class:`racktherm.execution.ramp.RampExecutor` for semantics.
+        """
+        return self._ramp_manager().start(
+            plan,
+            now_s=now_s,
+            fail_after=fail_after,
+            fail_after_steps=fail_after_steps,
+            thermal_guard=thermal_guard,
+            temperature_probe=temperature_probe,
+        )
+
+    start_ramp = execute_ramp
+    run_ramp = execute_ramp
+    ramp = execute_ramp
+    ramp_execute = execute_ramp
+
+    def resume_ramp(
+        self,
+        ramp,
+        *,
+        now_s: float,
+        fail_after: int | None = None,
+        fail_after_steps: int | None = None,
+        thermal_guard=None,
+        temperature_probe=None,
+    ):
+        """Resume a ramp from its last committed step."""
+        return self._ramp_manager().resume(
+            ramp,
+            now_s=now_s,
+            fail_after=fail_after,
+            fail_after_steps=fail_after_steps,
+            thermal_guard=thermal_guard,
+            temperature_probe=temperature_probe,
+        )
+
+    continue_ramp = resume_ramp
+
+    def rollback_ramp(self, ramp, *, now_s: float):
+        """Reverse every committed step of a ramp in reverse order."""
+        return self._ramp_manager().rollback(ramp, now_s=now_s)
+
+    def get_ramp(self, ramp_id: str):
+        """Return the mutable ramp run record, or ``None``."""
+        return self._ramp_manager().get_run(ramp_id)
+
     def rollback(self, plan: Plan, receipt: Receipt, *, now_s: float) -> Receipt:
         with self._lock:
             if receipt.plan_id != plan.plan_id:
@@ -235,3 +319,35 @@ class SimulationExecutor:
             rejected_reason=reason,
             completed_at_s=now_s,
         )
+
+
+# PEP 562 lazy re-exports so ramp names are importable from the simulator
+# module itself regardless of where the reference layout places them.
+_RAMP_LAZY_NAMES = {
+    "RampExecutor",
+    "RampRun",
+    "RampResult",
+    "ThermalGuard",
+    "ThermalGuardConfig",
+    "ThermalVerdict",
+    "SequenceTemperatureProbe",
+    "FixedTemperatureProbe",
+    "EstimateTemperatureProbe",
+    "execute_ramp",
+}
+
+
+def __getattr__(name: str):
+    if name in _RAMP_LAZY_NAMES:
+        from racktherm.execution import ramp as _ramp
+
+        return getattr(_ramp, name)
+    if name in {"RampConfig", "RampPlanner"}:
+        from racktherm.policy import ramp as _policy_ramp
+
+        return getattr(_policy_ramp, name)
+    if name in {"RampStatus", "RampPlan", "RampStep", "RampReceipt", "AppliedRampStep"}:
+        from racktherm import model as _model
+
+        return getattr(_model, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

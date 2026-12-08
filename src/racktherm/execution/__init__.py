@@ -1,3 +1,51 @@
 from .simulator import ExecutionConfig, SimulationExecutor, SimulationState
+from .ramp import (
+    EstimateTemperatureProbe,
+    FixedTemperatureProbe,
+    RampExecutor,
+    RampManager,
+    RampResult,
+    RampRun,
+    RampController,
+    MultiStepRampExecutor,
+    SequenceTemperatureProbe,
+    ThermalGuard,
+    ThermalGuardConfig,
+    ThermalVerdict,
+    execute_ramp,
+)
+from racktherm.model import (
+    AppliedRampStep,
+    RampPlan,
+    RampReceipt,
+    RampStatus,
+    RampStep,
+)
+from racktherm.policy.ramp import RampConfig, RampPlanner, segment_waypoints
 
-__all__ = ["ExecutionConfig", "SimulationExecutor", "SimulationState"]
+__all__ = [
+    "ExecutionConfig",
+    "SimulationExecutor",
+    "SimulationState",
+    "RampConfig",
+    "RampPlanner",
+    "segment_waypoints",
+    "RampStatus",
+    "RampStep",
+    "RampPlan",
+    "AppliedRampStep",
+    "RampReceipt",
+    "RampResult",
+    "RampRun",
+    "RampExecutor",
+    "RampController",
+    "RampManager",
+    "MultiStepRampExecutor",
+    "ThermalGuard",
+    "ThermalGuardConfig",
+    "ThermalVerdict",
+    "FixedTemperatureProbe",
+    "SequenceTemperatureProbe",
+    "EstimateTemperatureProbe",
+    "execute_ramp",
+]

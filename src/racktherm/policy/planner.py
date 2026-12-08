@@ -50,6 +50,46 @@ class AirflowPlanner:
         state_version: int,
         created_at_s: float,
     ) -> Plan:
+        return self._build_plan(
+            estimates,
+            current_airflow,
+            state_version=state_version,
+            created_at_s=created_at_s,
+            rate_limit=self.config.max_step,
+        )
+
+    def plan_destination(
+        self,
+        estimates: Iterable[Estimate],
+        current_airflow: Mapping[str, float],
+        *,
+        state_version: int,
+        created_at_s: float,
+    ) -> Plan:
+        """Plan the full safety endpoint without the one-step rate clamp.
+
+        The returned actions may move a region by more than
+        ``PlannerConfig.max_step``; :class:`racktherm.policy.ramp.RampPlanner`
+        decomposes this destination into rate-limited recoverable steps.
+        Endpoint channel resolution and all safety target rules still apply.
+        """
+        return self._build_plan(
+            estimates,
+            current_airflow,
+            state_version=state_version,
+            created_at_s=created_at_s,
+            rate_limit=1.0,
+        )
+
+    def _build_plan(
+        self,
+        estimates: Iterable[Estimate],
+        current_airflow: Mapping[str, float],
+        *,
+        state_version: int,
+        created_at_s: float,
+        rate_limit: float,
+    ) -> Plan:
         by_region = {item.region_id: item for item in estimates}
         missing = set(self.snapshot.regions) - set(by_region)
         if missing:
@@ -66,7 +106,7 @@ class AirflowPlanner:
             if not region.min_airflow <= current <= region.max_airflow:
                 raise RackThermError(f"current airflow outside region bounds: {region_id}")
             estimate = by_region[region_id]
-            target, reason = self._target(region, estimate, current)
+            target, reason = self._target(region, estimate, current, rate_limit=rate_limit)
             targets[region_id] = target
             reasons[region_id] = reason
         self._enforce_channels(targets, by_region, violations)
@@ -103,7 +143,14 @@ class AirflowPlanner:
             baseline_airflow=dict(sorted(current_airflow.items())),
         )
 
-    def _target(self, region, estimate: Estimate, current: float) -> tuple[float, str]:
+    def _target(
+        self,
+        region,
+        estimate: Estimate,
+        current: float,
+        *,
+        rate_limit: float,
+    ) -> tuple[float, str]:
         projected_outlet = estimate.outlet_c + max(0.0, estimate.slope_c_per_s) * self.config.slope_horizon_s
         headroom = region.max_outlet_c - self.config.safety_margin_c - projected_outlet
         if estimate.confidence < self.config.low_confidence:
@@ -120,8 +167,8 @@ class AirflowPlanner:
             desired = current
             reason = "retain current airflow"
         desired = max(region.min_airflow, min(region.max_airflow, desired))
-        lower = max(region.min_airflow, current - self.config.max_step)
-        upper = min(region.max_airflow, current + self.config.max_step)
+        lower = max(region.min_airflow, current - rate_limit)
+        upper = min(region.max_airflow, current + rate_limit)
         desired = max(lower, min(upper, desired))
         return self._nearest_level(desired, prefer_up=desired >= current), reason
 
@@ -191,3 +238,13 @@ class AirflowPlanner:
             if estimate.confidence < self.config.low_confidence and level < baseline[region_id]:
                 score += 1000.0
         return score
+
+
+# PEP 562 lazy re-export so ramp planner names are reachable from the
+# planner module as well as from racktherm.policy.ramp.
+def __getattr__(name: str):
+    if name in {"RampPlanner", "RampConfig", "RampPlan", "segment_waypoints"}:
+        from racktherm.policy import ramp as _ramp
+
+        return getattr(_ramp, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
