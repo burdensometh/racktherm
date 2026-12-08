@@ -119,6 +119,7 @@ class AppendOutcome:
     conflict: bool
     reason: str
     observation: Observation | None
+    late: bool = False
 
 
 class ObservationJournal:
@@ -128,16 +129,28 @@ class ObservationJournal:
     for a different measurement is a conflict, not last-write-wins, because
     silently choosing one reading would make a historical estimate depend on
     arrival order.
+
+    Late revision is deliberately bounded.  ``revision_lateness_s`` extends
+    the acceptance horizon behind the normal closed watermark; it never makes
+    the normal watermark move backwards and observations farther behind than
+    the bound are still discarded.  Accepted late observations are retained in
+    the same append-only journal and marked by ``AppendOutcome.late`` so a
+    caller can decide which already-estimated windows to reopen.
     """
 
-    def __init__(self, *, max_lateness_s: float = 30.0) -> None:
+    def __init__(self, *, max_lateness_s: float = 30.0, revision_lateness_s: float = 0.0) -> None:
         if max_lateness_s < 0:
             raise RackThermError("max_lateness_s cannot be negative")
+        if revision_lateness_s < 0:
+            raise RackThermError("revision_lateness_s cannot be negative")
         self.max_lateness_s = float(max_lateness_s)
+        self.revision_lateness_s = float(revision_lateness_s)
         self._lock = RLock()
         self._items: dict[tuple[str, str, int], Observation] = {}
         self._max_event_time = float("-inf")
         self._conflicts: list[tuple[Observation, Observation]] = []
+        self._late_accepted: list[Observation] = []
+        self._late_total = 0
 
     @property
     def watermark(self) -> float:
@@ -146,10 +159,40 @@ class ObservationJournal:
         return self._max_event_time - self.max_lateness_s
 
     @property
+    def revision_watermark(self) -> float:
+        """Oldest event time still eligible for bounded late revision."""
+        watermark = self.watermark
+        if watermark == float("-inf"):
+            return watermark
+        return watermark - self.revision_lateness_s
+
+    @property
     def conflicts(self) -> tuple[tuple[Observation, Observation], ...]:
         return tuple(self._conflicts)
 
-    def append(self, observation: Observation) -> AppendOutcome:
+    @property
+    def late_accepted(self) -> tuple[Observation, ...]:
+        return tuple(sorted(self._late_accepted, key=lambda item: (item.event_time_s, item.identity)))
+
+    @property
+    def late_accepted_total(self) -> int:
+        """Cumulative count accepted through the bounded late-revision path."""
+        return self._late_total
+
+    def drain_late(self) -> tuple[Observation, ...]:
+        """Return accepted late observations and clear the pending batch."""
+        with self._lock:
+            values = tuple(sorted(self._late_accepted, key=lambda item: (item.event_time_s, item.identity)))
+            self._late_accepted.clear()
+            return values
+
+    def append(
+        self,
+        observation: Observation,
+        *,
+        allow_late: bool = False,
+        late_revision_s: float | None = None,
+    ) -> AppendOutcome:
         with self._lock:
             previous = self._items.get(observation.identity)
             if previous is not None:
@@ -157,11 +200,34 @@ class ObservationJournal:
                     return AppendOutcome(False, True, False, "identical replay", previous)
                 self._conflicts.append((previous, observation))
                 return AppendOutcome(False, False, True, "identity reused with different content", None)
-            if observation.event_time_s < self.watermark:
+            watermark = self.watermark
+            if observation.event_time_s < watermark:
+                bound = self.revision_lateness_s if late_revision_s is None else float(late_revision_s)
+                if allow_late and bound > 0 and observation.event_time_s >= watermark - bound:
+                    self._items[observation.identity] = observation
+                    self._late_accepted.append(observation)
+                    self._late_total += 1
+                    return AppendOutcome(
+                        True, False, False, "accepted for bounded late revision", observation, late=True
+                    )
                 return AppendOutcome(False, False, False, "observation is behind the closed watermark", None)
             self._items[observation.identity] = observation
             self._max_event_time = max(self._max_event_time, observation.event_time_s)
             return AppendOutcome(True, False, False, "accepted", observation)
+
+    def append_late(
+        self,
+        observation: Observation,
+        *,
+        late_revision_s: float | None = None,
+    ) -> AppendOutcome:
+        """Append through the bounded late-revision path.
+
+        The journal's configured bound still applies unless a per-call bound is
+        supplied.  A journal configured with a zero bound therefore requires
+        the caller to state how far back revision is allowed.
+        """
+        return self.append(observation, allow_late=True, late_revision_s=late_revision_s)
 
     def append_many(self, observations: Iterable[Observation]) -> tuple[AppendOutcome, ...]:
         return tuple(self.append(item) for item in observations)

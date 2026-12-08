@@ -60,6 +60,25 @@ class WorkflowResult:
         return to_dict(self)
 
 
+@dataclass(slots=True)
+class LateRevisionResult:
+    """Outcome of a bounded late-revision batch.
+
+    ``outcomes`` mirrors ingestion decisions.  ``windows`` lists the reopened
+    window boundaries, ``estimates`` holds the replayed estimates for the newest
+    window, and ``revision`` is the estimator's monotonic revision after replay.
+    """
+
+    outcomes: tuple[dict[str, Any], ...]
+    windows: tuple[tuple[float, float], ...]
+    estimates: tuple[Estimate, ...]
+    revision: int
+    revised: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_dict(self)
+
+
 class RackThermService:
     """In-memory product service with explicit state boundaries."""
 
@@ -69,6 +88,7 @@ class RackThermService:
         registry: SensorRegistry,
         *,
         max_lateness_s: float = 30.0,
+        revision_lateness_s: float = 0.0,
         initial_airflow: Mapping[str, float] | None = None,
         estimator_config: EstimatorConfig | None = None,
         planner_config: PlannerConfig | None = None,
@@ -77,7 +97,9 @@ class RackThermService:
     ) -> None:
         self.snapshot = snapshot
         self.registry = registry
-        self.journal = ObservationJournal(max_lateness_s=max_lateness_s)
+        self.journal = ObservationJournal(
+            max_lateness_s=max_lateness_s, revision_lateness_s=revision_lateness_s
+        )
         self.projection = ProjectionIndex(snapshot, registry)
         self.estimator = Estimator(snapshot, estimator_config)
         self.planner = AirflowPlanner(snapshot, planner_config)
@@ -86,6 +108,7 @@ class RackThermService:
         self._last_estimates: tuple[Estimate, ...] = ()
         self._plans: dict[str, Plan] = {}
         self._receipts: dict[str, Receipt] = {}
+        self._late_revisions: list[dict[str, Any]] = []
 
     @classmethod
     def from_documents(
@@ -107,6 +130,88 @@ class RackThermService:
             outcome = self.journal.append(observation)
             results.append(to_dict(outcome))
         return tuple(results)
+
+    def ingest_late(
+        self,
+        values: Iterable[Mapping[str, Any] | Observation],
+        *,
+        late_revision_s: float | None = None,
+    ) -> "LateRevisionResult":
+        """Accept bounded late observations and reopen only affected windows.
+
+        The journal retains the bounded acceptance rule; this method then maps
+        every accepted late observation to the estimated windows whose event
+        range contains it.  Only those windows and the contiguous chain after
+        them are replayed.  If nothing was computed yet, the observations are
+        simply available to the next normal estimation.
+        """
+        accepted: list[Observation] = []
+        outcomes: list[dict[str, Any]] = []
+        for value in values:
+            observation = value if isinstance(value, Observation) else decode_observation(value)
+            self.registry.get(observation.sensor_id)
+            outcome = self.journal.append_late(observation, late_revision_s=late_revision_s)
+            outcomes.append(to_dict(outcome))
+            # The revision trigger is "this reading belongs to an already
+            # computed window", not merely the journal's late flag: an
+            # observation just inside the watermark can still land in a window
+            # that was estimated before it arrived.
+            if outcome.accepted and self._window_for(observation.event_time_s) is not None:
+                accepted.append(observation)
+        # The journal's pending batch is only a convenience queue; the service
+        # consumes accepted observations here, so keep it from growing.
+        self.journal.drain_late()
+        if not accepted:
+            return LateRevisionResult(tuple(outcomes), (), (), self.estimator.revision, False)
+        record = self._reopen_windows(accepted)
+        self._late_revisions.append(record)
+        self._last_estimates = self.estimator.latest_estimates()
+        return LateRevisionResult(
+            tuple(outcomes),
+            tuple(record["windows"]),
+            self._last_estimates,
+            self.estimator.revision,
+            bool(record["windows"]),
+        )
+
+    def _window_for(self, event_time_s: float) -> tuple[float, float] | None:
+        for start_s, end_s, _ in self.estimator.windows:
+            if start_s <= event_time_s < end_s:
+                return (start_s, end_s)
+        return None
+
+    def _reopen_windows(self, observations: Iterable[Observation]) -> dict[str, Any]:
+        replaced: set[tuple[float, float]] = set()
+        for observation in observations:
+            boundary = self._window_for(observation.event_time_s)
+            if boundary is not None:
+                replaced.add(boundary)
+        if not replaced:
+            return {
+                "windows": (),
+                "revision_before": self.estimator.revision,
+                "revision_after": self.estimator.revision,
+                "observations": (),
+            }
+        revision_before = self.estimator.revision
+        windows_before = {boundary[:2]: boundary[2] for boundary in self.estimator.windows}
+        replacements = {}
+        for start_s, end_s in replaced:
+            observations_in_window = self.journal.between(start_s, end_s)
+            replacements[(start_s, end_s)] = self.projection.project(observations_in_window)
+        self.estimator.revise_windows(replacements)
+        reopened = tuple(
+            (start_s, end_s)
+            for start_s, end_s, revision in self.estimator.windows
+            if windows_before.get((start_s, end_s)) != revision
+        )
+        self._last_estimates = self.estimator.latest_estimates()
+        return {
+            "windows": reopened,
+            "revision_before": revision_before,
+            "revision_after": self.estimator.revision,
+            "observations": tuple(item.identity for item in observations),
+        }
 
     def estimate(self, *, start_s: float, end_s: float) -> tuple[Estimate, ...]:
         observations = self.journal.between(start_s, end_s)
@@ -181,6 +286,9 @@ class RackThermService:
             "registry_identity": self.registry.identity,
             "journal_size": len(self.journal),
             "watermark": self.journal.watermark,
+            "revision_watermark": self.journal.revision_watermark,
+            "late_accepted": self.journal.late_accepted_total,
+            "late_revisions": len(self._late_revisions),
             "estimate_revision": self.estimator.revision,
             "execution_state_version": self.executor.state.version,
             "airflow": self.executor.state.copy_airflow(),

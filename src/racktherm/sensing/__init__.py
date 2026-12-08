@@ -1,4 +1,7 @@
-from .codec import decode_layout, decode_observation, encode_observation
-from .registry import ObservationJournal, SensorRegistry
+from .codec import decode_layout, decode_observation, encode_observation, decode_observation_stream
+from .registry import AppendOutcome, ObservationJournal, SensorRegistry
 
-__all__ = ["decode_layout", "decode_observation", "encode_observation", "ObservationJournal", "SensorRegistry"]
+__all__ = [
+    "AppendOutcome", "decode_layout", "decode_observation", "encode_observation",
+    "decode_observation_stream", "ObservationJournal", "SensorRegistry",
+]
