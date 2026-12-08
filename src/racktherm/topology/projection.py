@@ -20,6 +20,10 @@ class ProjectedValue:
     quality: Quality
     topology_version: int
     registry_version: int
+    # Evidence of how each contributing observation was interpreted: one
+    # ``(calibration revision, applied offset)`` pair per distinct revision, so
+    # a window mixing historical replay with live readings stays auditable.
+    calibration_applied: tuple[tuple[int, float], ...] = ()
 
 
 class ProjectionIndex:
@@ -68,6 +72,7 @@ class ProjectionIndex:
     def project(self, observations: Iterable[Observation]) -> tuple[ProjectedValue, ...]:
         self._assert_fresh()
         grouped: dict[tuple[str, SensorKind, float], list[tuple[Observation, float]]] = {}
+        evidence: dict[tuple[str, SensorKind, float], dict[int, float]] = {}
         for observation in observations:
             projection = self.get(observation.sensor_id)
             calibrated = self.registry.calibrate(observation)
@@ -75,6 +80,14 @@ class ProjectionIndex:
                 continue
             key = (projection.region_id, projection.kind, calibrated.event_time_s)
             grouped.setdefault(key, []).append((calibrated, projection.weight))
+            # Record the offset that belonged to the observation's own
+            # revision at the time it was recorded.  ``calibrate`` is
+            # idempotent, so an already-calibrated replay value still reports
+            # its single historical offset rather than a second application.
+            offset = self.registry.offset_for_revision(
+                calibrated.sensor_id, calibrated.calibration_version
+            )
+            evidence.setdefault(key, {}).setdefault(calibrated.calibration_version, offset)
         result: list[ProjectedValue] = []
         for (region_id, kind, event_time), values in grouped.items():
             temperatures = [observation.temperature_c for observation, _ in values]
@@ -88,5 +101,9 @@ class ProjectionIndex:
                 quality=quality,
                 topology_version=self.snapshot.version,
                 registry_version=self.registry_version,
+                calibration_applied=tuple(
+                    (version, evidence[(region_id, kind, event_time)][version])
+                    for version in sorted(evidence[(region_id, kind, event_time)])
+                ),
             ))
         return tuple(sorted(result, key=lambda item: (item.event_time_s, item.region_id, item.kind.value)))

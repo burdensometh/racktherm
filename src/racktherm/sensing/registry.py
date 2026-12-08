@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import RLock
 from typing import Iterable, Iterator, Mapping
 
-from racktherm.model import Observation, Quality, RackThermError, Sensor, canonical_json
+from racktherm.model import (
+    CalibrationRevision,
+    Observation,
+    Quality,
+    RackThermError,
+    Sensor,
+    canonical_json,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,12 +24,35 @@ class CalibrationChange:
     new_version: int
 
 
+def _merge_revisions(existing: Sensor, incoming: Sensor) -> tuple[CalibrationRevision, ...]:
+    """Combine two revision histories, rejecting any rewrite of the past.
+
+    A calibration revision is immutable evidence: the same revision number
+    must always map to the same offset.  Only genuinely new revisions may be
+    appended, and revisions can never move backwards.
+    """
+    by_version: dict[int, CalibrationRevision] = {item.version: item for item in existing.revisions}
+    for revision in incoming.revisions:
+        prior = by_version.get(revision.version)
+        if prior is not None and prior.offset_c != revision.offset_c:
+            raise RackThermError(
+                f"calibration revision {revision.version} of sensor {incoming.sensor_id} "
+                "is immutable and cannot be re-registered with a different offset"
+            )
+        by_version[revision.version] = revision
+    return tuple(by_version[key] for key in sorted(by_version))
+
+
 class SensorRegistry:
-    """Versioned sensor registry.
+    """Versioned sensor registry with an immutable per-sensor calibration history.
 
     Registry version changes whenever projection-relevant sensor metadata
     changes.  Callers can therefore key projection caches by both topology and
     registry version instead of silently retaining a stale calibration.
+
+    Every calibration revision ever registered is retained.  Observations are
+    interpreted against the revision they were recorded under, so updating the
+    current calibration never changes the meaning of a historical replay.
     """
 
     def __init__(self, sensors: Iterable[Sensor] = ()) -> None:
@@ -39,10 +69,13 @@ class SensorRegistry:
     def upsert(self, sensor: Sensor) -> bool:
         with self._lock:
             previous = self._sensors.get(sensor.sensor_id)
-            if previous == sensor:
-                return False
-            if previous and sensor.calibration_version < previous.calibration_version:
-                raise RackThermError("calibration version cannot move backwards")
+            if previous is not None:
+                if sensor.calibration_version < previous.calibration_version:
+                    raise RackThermError("calibration version cannot move backwards")
+                merged_history = _merge_revisions(previous, sensor)
+                sensor = replace(sensor, calibration_history=merged_history)
+                if previous == sensor:
+                    return False
             self._sensors[sensor.sensor_id] = sensor
             self._version += 1
             return True
@@ -83,32 +116,55 @@ class SensorRegistry:
                 "kind": sensor.kind.value,
                 "offset": sensor.calibration_offset_c,
                 "calibration_version": sensor.calibration_version,
+                "calibration_history": [
+                    {"version": item.version, "offset_c": item.offset_c}
+                    for item in sensor.revisions
+                ],
                 "enabled": sensor.enabled,
             }
             for sensor in self.all()
         ]
         return sha256(canonical_json(body).encode()).hexdigest()
 
+    def calibration_revisions(self, sensor_id: str) -> tuple[CalibrationRevision, ...]:
+        """Return the full retained calibration history for one sensor."""
+        return self.get(sensor_id).revisions
+
+    def offset_for_revision(self, sensor_id: str, calibration_version: int) -> float:
+        """Return the offset recorded for a specific calibration revision.
+
+        An unknown revision -- older than any retained entry or newer than the
+        current one -- is an explicit error rather than a zero offset.  Falling
+        back to zero would let an updated registry silently reinterpret a
+        historical observation during replay.
+        """
+        sensor = self.get(sensor_id)
+        for revision in sensor.revisions:
+            if revision.version == calibration_version:
+                return revision.offset_c
+        raise RackThermError(
+            f"observation for sensor {sensor_id} references unknown calibration "
+            f"revision {calibration_version}; known revisions: "
+            f"{[item.version for item in sensor.revisions]}"
+        )
+
     def calibrate(self, observation: Observation) -> Observation:
         sensor = self.get(observation.sensor_id)
         if not sensor.enabled:
             raise RackThermError(f"sensor is disabled: {sensor.sensor_id}")
-        if observation.calibration_version > sensor.calibration_version:
-            raise RackThermError("observation refers to an unknown future calibration")
-        # The current offset is only valid for the same calibration revision.
-        # Older observations retain their historical value for deterministic
-        # replay rather than being silently reinterpreted.
-        offset = sensor.calibration_offset_c if observation.calibration_version == sensor.calibration_version else 0.0
-        return Observation(
-            sensor_id=observation.sensor_id,
-            sequence=observation.sequence,
-            event_time_s=observation.event_time_s,
-            received_time_s=observation.received_time_s,
+        # Idempotent boundary: a value already calibrated for its recorded
+        # revision passes through unchanged, so mixing historical replay with
+        # live reads can never apply an offset twice.
+        if observation.calibration_applied:
+            return observation
+        # Resolve the offset that was authoritative when the observation was
+        # recorded.  A missing revision blocks verification instead of being
+        # silently treated as a zero offset.
+        offset = self.offset_for_revision(observation.sensor_id, observation.calibration_version)
+        return replace(
+            observation,
             temperature_c=observation.temperature_c + offset,
-            quality=observation.quality,
-            source_version=observation.source_version,
-            calibration_version=observation.calibration_version,
-            source_id=observation.source_id,
+            calibration_applied=True,
         )
 
 

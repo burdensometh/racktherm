@@ -80,6 +80,23 @@ class Position:
 
 
 @dataclass(frozen=True, slots=True)
+class CalibrationRevision:
+    """One immutable point in a sensor's calibration history.
+
+    Historical observations are interpreted with the offset of the revision
+    they were recorded under, never with a newer offset or a silent zero.
+    """
+
+    version: int
+    offset_c: float
+
+    def __post_init__(self) -> None:
+        if self.version < 1:
+            raise RackThermError("calibration revision version must be positive")
+        require_finite("calibration offset_c", self.offset_c)
+
+
+@dataclass(frozen=True, slots=True)
 class Sensor:
     sensor_id: str
     position: Position
@@ -87,6 +104,7 @@ class Sensor:
     calibration_offset_c: float = 0.0
     calibration_version: int = 1
     enabled: bool = True
+    calibration_history: tuple[CalibrationRevision, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.sensor_id:
@@ -94,6 +112,29 @@ class Sensor:
         require_finite("calibration_offset_c", self.calibration_offset_c)
         if self.calibration_version < 1:
             raise RackThermError("calibration_version must be positive")
+        if self.calibration_history:
+            versions = [item.version for item in self.calibration_history]
+            if len(set(versions)) != len(versions):
+                raise RackThermError("calibration history contains duplicate revisions")
+            if versions != sorted(versions):
+                raise RackThermError("calibration history must be ordered by revision")
+            current = {item.version: item.offset_c for item in self.calibration_history}
+            if self.calibration_version not in current:
+                raise RackThermError("calibration history must contain the current revision")
+            if current[self.calibration_version] != self.calibration_offset_c:
+                raise RackThermError("calibration history disagrees with the current offset")
+
+    @property
+    def revisions(self) -> tuple[CalibrationRevision, ...]:
+        """Effective calibration history, including the current revision.
+
+        Sensors constructed without an explicit history (for example legacy
+        v1 layouts) still expose a single-entry history so every revision an
+        observation can reference is resolvable through one interface.
+        """
+        if self.calibration_history:
+            return self.calibration_history
+        return (CalibrationRevision(self.calibration_version, self.calibration_offset_c),)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +148,11 @@ class Observation:
     source_version: int = 2
     calibration_version: int = 1
     source_id: str = "default"
+    # Internal-only marker: a projection/registry boundary has already applied
+    # the offset for ``calibration_version``.  It is never read from or written
+    # to the wire formats; it makes re-calibrating a mixed replay/live stream
+    # idempotent so an offset cannot be applied twice.
+    calibration_applied: bool = False
 
     def __post_init__(self) -> None:
         if not self.sensor_id or not self.source_id:

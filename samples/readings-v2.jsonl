@@ -1,3 +1,5 @@
+{"version":2,"sensor_id":"a-low-in","sequence":3,"event_time_s":8,"received_time_s":58,"temperature_c":23.75,"quality":"good","calibration_version":1,"source_id":"collector-a"}
+{"version":2,"sensor_id":"b-low-out","sequence":3,"event_time_s":8,"received_time_s":58,"temperature_c":32.7,"quality":"good","calibration_version":1,"source_id":"collector-b"}
 {"version":2,"sensor_id":"a-low-in","sequence":1,"event_time_s":10,"received_time_s":12,"temperature_c":24.0,"quality":"good","calibration_version":2,"source_id":"collector-a"}
 {"version":2,"sensor_id":"a-low-out","sequence":1,"event_time_s":10,"received_time_s":12,"temperature_c":34.0,"quality":"good","calibration_version":1,"source_id":"collector-a"}
 {"version":2,"sensor_id":"a-high-in","sequence":1,"event_time_s":10,"received_time_s":14,"temperature_c":27.0,"quality":"good","calibration_version":3,"source_id":"collector-a"}

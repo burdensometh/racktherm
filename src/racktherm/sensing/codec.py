@@ -9,7 +9,16 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-from racktherm.model import Observation, Position, Quality, RackThermError, Sensor, SensorKind, to_dict
+from racktherm.model import (
+    CalibrationRevision,
+    Observation,
+    Position,
+    Quality,
+    RackThermError,
+    Sensor,
+    SensorKind,
+    to_dict,
+)
 
 
 def _mapping(value: Any, name: str) -> Mapping[str, Any]:
@@ -22,6 +31,22 @@ def _required(data: Mapping[str, Any], key: str) -> Any:
     if key not in data:
         raise RackThermError(f"missing required field: {key}")
     return data[key]
+
+
+def _decode_calibration_history(data: Mapping[str, Any]) -> tuple[CalibrationRevision, ...]:
+    raw = data.get("calibration_history")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not raw:
+        raise RackThermError("calibration_history must be a non-empty array")
+    history: list[CalibrationRevision] = []
+    for item in raw:
+        entry = _mapping(item, "calibration_history entry")
+        history.append(CalibrationRevision(
+            version=int(_required(entry, "calibration_version")),
+            offset_c=float(_required(entry, "calibration_offset_c")),
+        ))
+    return tuple(history)
 
 
 def decode_sensor(value: Mapping[str, Any], *, version: int) -> Sensor:
@@ -37,6 +62,9 @@ def decode_sensor(value: Mapping[str, Any], *, version: int) -> Sensor:
         raw_kind = str(data.get("type", "inlet"))
         offset = float(data.get("offset_milli_c", 0.0)) / 1000.0
         calibration_version = int(data.get("calibration_revision", 1))
+        # Legacy layouts carry only the current revision; the historical
+        # revisions are reconstructed by the registry on later upserts.
+        calibration_history: tuple[CalibrationRevision, ...] = ()
     elif version == 2:
         position_data = _mapping(_required(data, "position"), "position")
         position = Position(
@@ -49,6 +77,7 @@ def decode_sensor(value: Mapping[str, Any], *, version: int) -> Sensor:
         raw_kind = str(_required(data, "kind"))
         offset = float(data.get("calibration_offset_c", 0.0))
         calibration_version = int(data.get("calibration_version", 1))
+        calibration_history = _decode_calibration_history(data)
     else:
         raise RackThermError(f"unsupported layout version: {version}")
     try:
@@ -62,6 +91,7 @@ def decode_sensor(value: Mapping[str, Any], *, version: int) -> Sensor:
         calibration_offset_c=offset,
         calibration_version=calibration_version,
         enabled=bool(data.get("enabled", True)),
+        calibration_history=calibration_history,
     )
 
 
@@ -130,6 +160,8 @@ def encode_observation(observation: Observation, *, version: int = 2) -> dict[st
         raise RackThermError(f"unsupported output version: {version}")
     result = to_dict(observation)
     result["version"] = result.pop("source_version")
+    # Internal calibration bookkeeping never leaves the process boundary.
+    result.pop("calibration_applied", None)
     return result
 
 

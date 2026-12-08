@@ -9,8 +9,8 @@ from racktherm.api import RackThermService, load_json, load_jsonl, topology_from
 from racktherm.estimation import Estimator, EstimatorConfig
 from racktherm.execution import SimulationExecutor
 from racktherm.model import (
-    Action, Channel, Estimate, Observation, Plan, PlanStatus, Position, Quality,
-    RackThermError, Region, Sensor, SensorKind, VerificationStatus,
+    Action, CalibrationRevision, Channel, Estimate, Observation, Plan, PlanStatus,
+    Position, Quality, RackThermError, Region, Sensor, SensorKind, VerificationStatus,
 )
 from racktherm.policy import AirflowPlanner, PlannerConfig, exhaustive_plan
 from racktherm.sensing import ObservationJournal, SensorRegistry, decode_layout, decode_observation, encode_observation
@@ -69,10 +69,42 @@ class CodecTests(unittest.TestCase):
         original = Observation("s", 4, 2.5, 2.8, 25.125, Quality.SUSPECT, 1, 2, "legacy")
         self.assertEqual(decode_observation(encode_observation(original, version=1)), original)
 
-    def test_old_and_new_layout_have_same_sensor_semantics(self):
+    def test_v2_wire_format_omits_internal_calibration_marker(self):
+        original = Observation("s", 4, 2.5, 2.8, 25.125, Quality.SUSPECT, 2, 3, "default", calibration_applied=True)
+        encoded = encode_observation(original, version=2)
+        self.assertNotIn("calibration_applied", encoded)
+        decoded = decode_observation(encoded)
+        self.assertFalse(decoded.calibration_applied)
+        self.assertEqual(decoded.calibration_version, 3)
+
+    def test_layout_calibration_history_decodes(self):
+        _, sensors = decode_layout(load_json(ROOT / "samples/layout-v2.json"))
+        history = {item.sensor_id: item.revisions for item in sensors}
+        self.assertEqual(
+            [(r.version, r.offset_c) for r in history["a-high-in"]],
+            [(1, 0.2), (2, 0.05), (3, -0.1)],
+        )
+
+    def test_old_and_new_layout_have_same_current_sensor_semantics(self):
         _, old = decode_layout(load_json(ROOT / "samples/layout-v1.json"))
         _, new = decode_layout(load_json(ROOT / "samples/layout-v2.json"))
-        self.assertEqual(old, new)
+        # The frozen v1 material has no history field; its current revision,
+        # offset, position and kind must still decode identically to v2.
+        self.assertEqual(len(old), len(new))
+        for legacy, current in zip(old, new):
+            self.assertEqual(legacy.sensor_id, current.sensor_id)
+            self.assertEqual(legacy.position, current.position)
+            self.assertEqual(legacy.kind, current.kind)
+            self.assertEqual(legacy.enabled, current.enabled)
+            self.assertEqual(legacy.calibration_version, current.calibration_version)
+            self.assertEqual(legacy.calibration_offset_c, current.calibration_offset_c)
+        # v2 additionally retains the revisions the v1-era sensors were
+        # recorded under, so historical observations stay interpretable.
+        histories = {sensor.sensor_id: sensor.revisions for sensor in new}
+        self.assertEqual(
+            [item.version for item in histories["a-low-in"]], [1, 2],
+        )
+        self.assertEqual(histories["a-low-in"][0].offset_c, 0.25)
 
     def test_unknown_version_rejected(self):
         with self.assertRaises(RackThermError):
@@ -102,12 +134,95 @@ class SensingTests(unittest.TestCase):
         self.assertFalse(result.accepted)
         self.assertIn("watermark", result.reason)
 
-    def test_calibration_only_applies_to_matching_revision(self):
-        registry = SensorRegistry([Sensor("s", Position("r1", 1, "front"), SensorKind.INLET, 1.0, 2)])
+    def _registry_with_history(self):
+        # Current revision 2 with offset +1.0; historical revision 1 had +1.5.
+        sensor = Sensor(
+            "s", Position("r1", 1, "front"), SensorKind.INLET,
+            calibration_offset_c=1.0, calibration_version=2,
+            calibration_history=(
+                CalibrationRevision(1, 1.5), CalibrationRevision(2, 1.0),
+            ),
+        )
+        return SensorRegistry([sensor])
+
+    def test_historical_observation_uses_its_own_revision_offset(self):
+        registry = self._registry_with_history()
         current = registry.calibrate(Observation("s", 1, 1, 1, 20, calibration_version=2))
         historical = registry.calibrate(Observation("s", 2, 2, 2, 20, calibration_version=1))
-        self.assertEqual(current.temperature_c, 21)
-        self.assertEqual(historical.temperature_c, 20)
+        self.assertEqual(current.temperature_c, 21.0)
+        self.assertTrue(current.calibration_applied)
+        # The old revision is explained by its recorded +1.5 offset, not zero.
+        self.assertEqual(historical.temperature_c, 21.5)
+        self.assertTrue(historical.calibration_applied)
+        self.assertEqual(registry.offset_for_revision("s", 1), 1.5)
+        self.assertEqual(registry.offset_for_revision("s", 2), 1.0)
+
+    def test_unknown_old_revision_blocks_calibration(self):
+        registry = self._registry_with_history()
+        # Revision 0 predates every retained entry: it must not be treated as
+        # a zero offset; verification has to stop on the missing evidence.
+        with self.assertRaisesRegex(RackThermError, "unknown calibration revision"):
+            registry.calibrate(Observation("s", 3, 3, 3, 20, calibration_version=0))
+
+    def test_unknown_future_revision_blocks_calibration(self):
+        registry = self._registry_with_history()
+        with self.assertRaisesRegex(RackThermError, "unknown calibration revision"):
+            registry.calibrate(Observation("s", 4, 4, 4, 20, calibration_version=9))
+
+    def test_calibration_is_idempotent_for_mixed_replay(self):
+        registry = self._registry_with_history()
+        historical = registry.calibrate(Observation("s", 2, 2, 2, 20, calibration_version=1))
+        # Re-feeding an already-calibrated value (e.g. replayed after live
+        # reads) must not add the offset a second time.
+        again = registry.calibrate(historical)
+        self.assertEqual(again, historical)
+        self.assertEqual(again.temperature_c, 21.5)
+
+    def test_registry_upsert_preserves_and_extends_calibration_history(self):
+        registry = self._registry_with_history()
+        registry.upsert(Sensor(
+            "s", Position("r1", 1, "front"), SensorKind.INLET,
+            calibration_offset_c=0.5, calibration_version=3,
+        ))
+        revisions = registry.calibration_revisions("s")
+        self.assertEqual(
+            [(item.version, item.offset_c) for item in revisions],
+            [(1, 1.5), (2, 1.0), (3, 0.5)],
+        )
+        # A replay recorded under revision 1 is still explained correctly
+        # after the current calibration has moved on to revision 3.
+        replayed = registry.calibrate(Observation("s", 5, 5, 5, 20, calibration_version=1))
+        self.assertEqual(replayed.temperature_c, 21.5)
+        live = registry.calibrate(Observation("s", 6, 6, 6, 20, calibration_version=3))
+        self.assertEqual(live.temperature_c, 20.5)
+
+    def test_registered_revision_offset_is_immutable(self):
+        registry = self._registry_with_history()
+        # Re-registering an existing revision with a different offset would
+        # rewrite history and change every replay; it is rejected outright.
+        with self.assertRaisesRegex(RackThermError, "immutable"):
+            registry.upsert(Sensor(
+                "s", Position("r1", 1, "front"), SensorKind.INLET,
+                calibration_offset_c=9.9, calibration_version=2,
+            ))
+
+    def test_sensor_without_history_exposes_single_current_revision(self):
+        # Legacy construction (v1 layout) still yields a resolvable history.
+        registry = SensorRegistry([Sensor("s", Position("r1", 1, "front"), SensorKind.INLET, 1.0, 2)])
+        self.assertEqual(
+            [(item.version, item.offset_c) for item in registry.calibration_revisions("s")],
+            [(2, 1.0)],
+        )
+        with self.assertRaises(RackThermError):
+            registry.offset_for_revision("s", 1)
+
+    def test_sensor_history_must_agree_with_current_offset(self):
+        with self.assertRaises(RackThermError):
+            Sensor(
+                "s", Position("r1", 1, "front"), SensorKind.INLET,
+                calibration_offset_c=1.0, calibration_version=2,
+                calibration_history=(CalibrationRevision(1, 1.5), CalibrationRevision(2, 2.0)),
+            )
 
 
 class TopologyTests(unittest.TestCase):
@@ -137,6 +252,40 @@ class TopologyTests(unittest.TestCase):
         graph.upsert_edge(AirflowEdge("c", "a", 0.1, 1, "shared"))
         with self.assertRaisesRegex(RackThermError, "cycle"):
             graph.topological_order()
+
+    def test_projection_records_per_revision_calibration_evidence(self):
+        _, snapshot = graph_fixture()
+        registry = SensorRegistry([
+            Sensor(
+                "ai", Position("r1", 2, "front"), SensorKind.INLET,
+                calibration_offset_c=1.0, calibration_version=2,
+                calibration_history=(CalibrationRevision(1, 1.5), CalibrationRevision(2, 1.0)),
+            ),
+            Sensor("ao", Position("r1", 3, "rear"), SensorKind.OUTLET),
+            Sensor("bi", Position("r1", 12, "front"), SensorKind.INLET),
+            Sensor("bo", Position("r1", 13, "rear"), SensorKind.OUTLET),
+            Sensor("ci", Position("r1", 22, "front"), SensorKind.INLET),
+            Sensor("co", Position("r1", 23, "rear"), SensorKind.OUTLET),
+        ])
+        index = ProjectionIndex(snapshot, registry)
+        # Same sensor, same window: one replayed old-revision reading and one
+        # live current-revision reading share a projection bucket.
+        projected = index.project((
+            Observation("ai", 1, 10, 58, 20.0, calibration_version=1),
+            Observation("ai", 2, 10, 11, 20.0, calibration_version=2),
+        ))
+        self.assertEqual(len(projected), 1)
+        value = projected[0]
+        self.assertEqual(value.calibration_applied, ((1, 1.5), (2, 1.0)))
+        # 21.5 = 20 + historical offset; 21.0 = 20 + current offset.
+        self.assertAlmostEqual(value.temperature_c, 21.25)
+
+    def test_projection_blocks_unknown_calibration_revision(self):
+        _, snapshot = graph_fixture()
+        registry = registry_fixture()
+        index = ProjectionIndex(snapshot, registry)
+        with self.assertRaisesRegex(RackThermError, "unknown calibration revision"):
+            index.project((Observation("ai", 1, 10, 10, 25, calibration_version=7),))
 
 
 class EstimationTests(unittest.TestCase):
@@ -302,6 +451,40 @@ class EndToEndTests(unittest.TestCase):
         service.ingest(load_jsonl(ROOT / "samples/readings-v1.jsonl"))
         values = service.estimate(start_s=0, end_s=60)
         self.assertEqual({item.region_id for item in values}, {"rack-a-low", "rack-a-high", "rack-b-low"})
+
+    def test_mixed_historical_and_live_window_keeps_revision_offsets(self):
+        service = RackThermService.from_documents(
+            load_json(ROOT / "samples/topology.json"), load_json(ROOT / "samples/layout-v2.json")
+        )
+        service.ingest(load_jsonl(ROOT / "samples/readings-v2.jsonl"))
+        values = service.estimate(start_s=0, end_s=60)
+        # The window projects successfully even though it mixes revision-1
+        # replay rows with current revision-2/3 live rows.
+        self.assertTrue(all(item.observation_count >= 1 for item in values))
+        projected = service.projection.project(service.journal.between(0, 60))
+        used = {revision for item in projected for revision, _ in item.calibration_applied}
+        # Both the replayed old revision and the current live revisions were
+        # resolved through the retained calibration history.
+        self.assertIn(1, used)
+        self.assertTrue(used & {2, 3})
+        historical = service.registry.offset_for_revision("a-low-in", 1)
+        current = service.registry.offset_for_revision("a-low-in", 2)
+        self.assertNotEqual(historical, current)
+
+    def test_unknown_revision_blocks_verification_pipeline(self):
+        service = RackThermService.from_documents(
+            load_json(ROOT / "samples/topology.json"), load_json(ROOT / "samples/layout-v2.json")
+        )
+        # Ingestion itself is permissive: the raw evidence is retained and
+        # stays readable even when its calibration cannot yet be resolved.
+        outcomes = service.ingest([{
+            "version": 2, "sensor_id": "a-low-in", "sequence": 99,
+            "event_time_s": 12, "received_time_s": 13, "temperature_c": 24.0,
+            "quality": "good", "calibration_version": 42, "source_id": "collector-a",
+        }])
+        self.assertTrue(all(item["accepted"] for item in outcomes))
+        with self.assertRaisesRegex(RackThermError, "unknown calibration revision"):
+            service.estimate(start_s=0, end_s=60)
 
 
 if __name__ == "__main__":
