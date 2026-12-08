@@ -1,4 +1,44 @@
 from .planner import AirflowPlanner, PlannerConfig
 from .oracle import exhaustive_plan
+from .recovery import (
+    FailureAttribution,
+    FailureKind,
+    RecoveryConfig,
+    RecoveryLoop,
+    RecoveryPlanner,
+    RecoveryResult,
+    RecoveryRound,
+    RecoveryStatus,
+    RepairStrategy,
+    TargetedPlanner,
+    TargetedRepair,
+    RecoveryOrchestrator,
+    action_signature,
+    airflow_signature,
+    attribute_failures,
+    classify_failures,
+    attribute_constraints,
+)
 
-__all__ = ["AirflowPlanner", "PlannerConfig", "exhaustive_plan"]
+__all__ = [
+    "AirflowPlanner",
+    "PlannerConfig",
+    "exhaustive_plan",
+    "FailureAttribution",
+    "FailureKind",
+    "RepairStrategy",
+    "TargetedPlanner",
+    "RecoveryPlanner",
+    "TargetedRepair",
+    "RecoveryConfig",
+    "RecoveryRound",
+    "RecoveryStatus",
+    "RecoveryResult",
+    "RecoveryLoop",
+    "RecoveryOrchestrator",
+    "attribute_failures",
+    "classify_failures",
+    "attribute_constraints",
+    "action_signature",
+    "airflow_signature",
+]

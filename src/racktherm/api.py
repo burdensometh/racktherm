@@ -10,7 +10,7 @@ from typing import Any, Iterable, Mapping
 from .estimation import Estimator, EstimatorConfig
 from .execution import ExecutionConfig, SimulationExecutor
 from .model import Channel, Estimate, Observation, Plan, RackThermError, Receipt, Region, VerificationReport, to_dict
-from .policy import AirflowPlanner, PlannerConfig
+from .policy import AirflowPlanner, PlannerConfig, RecoveryConfig, RecoveryLoop, RecoveryResult
 from .sensing import ObservationJournal, SensorRegistry, decode_layout, decode_observation
 from .topology import AirflowEdge, AirflowGraph, ProjectionIndex, TopologySnapshot
 from .verification import ForwardConfig, ForwardVerifier
@@ -55,9 +55,14 @@ class WorkflowResult:
     plan: Plan
     receipt: Receipt
     verification: VerificationReport
+    recovery: RecoveryResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return to_dict(self)
+        data = to_dict(self)
+        # Keep the legacy four-key workflow shape when no recovery run is attached.
+        if data.get("recovery") is None:
+            data.pop("recovery", None)
+        return data
 
 
 class RackThermService:
@@ -166,12 +171,72 @@ class RackThermService:
         end_s: float,
         now_s: float,
         fail_after: int | None = None,
+        recovery_config: RecoveryConfig | None = None,
     ) -> WorkflowResult:
+        if recovery_config is not None:
+            recovery = self.run_recovery(
+                start_s=start_s,
+                end_s=end_s,
+                now_s=now_s,
+                fail_after=fail_after,
+                recovery_config=recovery_config,
+            )
+            executed = recovery.executed_round
+            if executed is None or executed.plan is None or executed.receipt is None or executed.report is None:
+                raise RackThermError("recovery run produced no executable round")
+            return WorkflowResult(
+                recovery.estimates,
+                executed.plan,
+                executed.receipt,
+                executed.report,
+                recovery=recovery,
+            )
         estimates = self.estimate(start_s=start_s, end_s=end_s)
         plan = self.create_plan(now_s=now_s)
         receipt = self.execute(plan.plan_id, now_s=now_s, fail_after=fail_after)
         verification = self.verify(plan.plan_id, receipt.receipt_id, now_s=now_s)
         return WorkflowResult(estimates, plan, receipt, verification)
+
+    def run_recovery(
+        self,
+        *,
+        start_s: float,
+        end_s: float,
+        now_s: float,
+        fail_after: int | None = None,
+        recovery_config: RecoveryConfig | None = None,
+    ) -> RecoveryResult:
+        """Run the window and close the failure-driven targeted recovery loop.
+
+        The first round is the ordinary estimate -> plan -> execute -> verify
+        sequence.  Every later round attributes the latest verification
+        failures to regions, channels or the receipt, plans only the actions
+        that can repair those responsibilities from the executor's *latest*
+        airflow/state version, executes them, and re-verifies.  The returned
+        :class:`RecoveryResult` retains one reason record per round and the
+        loop never repeats an executed plan signature.
+        """
+        estimates = self.estimate(start_s=start_s, end_s=end_s)
+        loop = RecoveryLoop(
+            self.planner, self.executor, self.verifier, recovery_config or RecoveryConfig()
+        )
+        recovery = loop.run(estimates, now_s=now_s, fail_after=fail_after)
+        for round_record in recovery.rounds:
+            if round_record.plan is None or round_record.receipt is None:
+                continue
+            self._plans[round_record.plan.plan_id] = round_record.plan
+            self._receipts[round_record.receipt.receipt_id] = round_record.receipt
+            feedback = {
+                item.action.region_id: item.action.delta
+                for item in round_record.receipt.applied
+            }
+            if feedback:
+                self.estimator.apply_execution_feedback(round_record.receipt.receipt_id, feedback)
+        return recovery
+
+    # Convenience aliases for callers that name the recovery entrypoint explicitly.
+    run_with_recovery = run_recovery
+    recover = run_recovery
 
     def status(self) -> dict[str, Any]:
         return {
