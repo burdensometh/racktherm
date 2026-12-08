@@ -45,6 +45,29 @@ class VerificationStatus(str, Enum):
     INDETERMINATE = "indeterminate"
 
 
+class ProtectionClass(str, Enum):
+    """How much evidential weight backs a region's thermal risk.
+
+    A sensor failure can leave the temperature estimate high while its
+    confidence collapses.  The planner therefore keeps protection quotas for
+    trusted hotspots and evidence-gap hotspots as separate buckets instead of
+    treating every high reading as equally actionable.
+    """
+
+    CREDIBLE_HOTSPOT = "credible_hotspot"
+    EVIDENCE_GAP_HOTSPOT = "evidence_gap_hotspot"
+    CREDIBLE_NORMAL = "credible_normal"
+    EVIDENCE_GAP_NORMAL = "evidence_gap_normal"
+
+    @property
+    def is_hotspot(self) -> bool:
+        return self in {ProtectionClass.CREDIBLE_HOTSPOT, ProtectionClass.EVIDENCE_GAP_HOTSPOT}
+
+    @property
+    def evidence_gap(self) -> bool:
+        return self in {ProtectionClass.EVIDENCE_GAP_HOTSPOT, ProtectionClass.EVIDENCE_GAP_NORMAL}
+
+
 def require_finite(name: str, value: float) -> float:
     if not math.isfinite(value):
         raise RackThermError(f"{name} must be finite")
@@ -232,6 +255,105 @@ class Action:
 
 
 @dataclass(frozen=True, slots=True)
+class ProtectionQuota:
+    """One region's reserved protection allowance for a planning round.
+
+    ``floor_airflow`` is the non-negotiable lower bound.  For evidence-gap
+    regions it is at least the airflow the region currently receives, so a
+    failed sensor can never make the planner pay less protection than before.
+    ``requested_airflow`` is the heat/confidence-driven target before shared
+    channel arbitration; ``reserved_airflow`` is the level the allocation
+    actually commits to.
+    """
+
+    region_id: str
+    protection_class: str
+    hotspot: bool
+    confidence: float
+    current_airflow: float
+    floor_airflow: float
+    requested_airflow: float
+    reserved_airflow: float
+    estimate_revision: int
+    evidence_reasons: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in (
+            "confidence", "current_airflow", "floor_airflow",
+            "requested_airflow", "reserved_airflow",
+        ):
+            require_finite(name, getattr(self, name))
+        if not 0.0 <= self.confidence <= 1.0:
+            raise RackThermError("quota confidence must lie in [0, 1]")
+        if self.estimate_revision < 1:
+            raise RackThermError("quota estimate revision must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelReservation:
+    """Weighted shared-channel demand broken down by protection class."""
+
+    channel_id: str
+    capacity: float
+    baseline_demand: float
+    requested_demand: float
+    floor_demand: float
+    reserved_demand: float
+    demand_by_class: Mapping[str, float]
+    floor_demand_by_class: Mapping[str, float]
+    region_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ShortageReason:
+    """A traceable explanation of why shared channels cannot honor the quotas.
+
+    The ``trace`` bundle carries the exact estimates, classifications,
+    floors/requests/reservations and channel weights behind the decision so a
+    caller can audit the insufficiency without re-running the planner.
+    """
+
+    shortage_id: str
+    code: str
+    channel_id: str | None
+    protection_class: str | None
+    region_ids: tuple[str, ...]
+    required_demand: float
+    available_capacity: float
+    shortfall: float
+    detail: str
+    trace: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectionAllocation:
+    """Class-separated protection quotas and any channel shortage findings."""
+
+    policy: str
+    credible_confidence: float
+    hotspot_margin_c: float
+    quotas: tuple[ProtectionQuota, ...]
+    channels: tuple[ChannelReservation, ...]
+    shortages: tuple[ShortageReason, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.shortages
+
+    def quota_for(self, region_id: str) -> ProtectionQuota | None:
+        for quota in self.quotas:
+            if quota.region_id == region_id:
+                return quota
+        return None
+
+    def reserved_demand_for_class(self, channel_id: str, protection_class: str) -> float:
+        for channel in self.channels:
+            if channel.channel_id == channel_id:
+                return float(channel.demand_by_class.get(protection_class, 0.0))
+        raise RackThermError(f"unknown channel in protection allocation: {channel_id}")
+
+
+@dataclass(frozen=True, slots=True)
 class Plan:
     plan_id: str
     topology_version: int
@@ -243,6 +365,7 @@ class Plan:
     feasible: bool
     violations: tuple[str, ...] = ()
     baseline_airflow: Mapping[str, float] = field(default_factory=dict)
+    protection: ProtectionAllocation | None = None
 
     def __post_init__(self) -> None:
         if not self.plan_id:
@@ -251,6 +374,14 @@ class Plan:
         require_finite("objective", self.objective)
         if len({a.region_id for a in self.actions}) != len(self.actions):
             raise RackThermError("plan may contain at most one action per region")
+
+    @property
+    def shortages(self) -> tuple[ShortageReason, ...]:
+        return self.protection.shortages if self.protection is not None else ()
+
+    @property
+    def protection_shortage(self) -> bool:
+        return bool(self.shortages)
 
 
 @dataclass(frozen=True, slots=True)

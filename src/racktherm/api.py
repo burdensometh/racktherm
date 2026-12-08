@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .estimation import Estimator, EstimatorConfig
 from .execution import ExecutionConfig, SimulationExecutor
-from .model import Channel, Estimate, Observation, Plan, RackThermError, Receipt, Region, VerificationReport, to_dict
+from .model import (
+    Channel,
+    Estimate,
+    Observation,
+    Plan,
+    RackThermError,
+    Receipt,
+    Region,
+    ShortageReason,
+    VerificationReport,
+    to_dict,
+)
 from .policy import AirflowPlanner, PlannerConfig
 from .sensing import ObservationJournal, SensorRegistry, decode_layout, decode_observation
 from .topology import AirflowEdge, AirflowGraph, ProjectionIndex, TopologySnapshot
@@ -60,6 +71,73 @@ class WorkflowResult:
         return to_dict(self)
 
 
+@dataclass(slots=True)
+class WindowRun:
+    """Outcome of one estimate→plan→(execute→verify) window.
+
+    A ``protection_shortage`` run stops at the planner gate: the failed plan
+    and its traceable shortage reasons are returned without ever being handed
+    to the executor, so ``receipt`` and ``verification`` are ``None``.
+    """
+
+    estimates: tuple[Estimate, ...]
+    plan: Plan
+    run_status: str
+    receipt: Receipt | None = None
+    verification: VerificationReport | None = None
+    shortages: tuple[ShortageReason, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_dict(self)
+
+
+@dataclass(slots=True)
+class PlanExplanation:
+    """Retained evidence that lets an old plan explain its original judgment.
+
+    The basis estimates are the exact revision the plan was built from; later
+    observations may have produced newer revisions without rewriting history.
+    """
+
+    plan: Plan
+    estimates: tuple[Estimate, ...]
+    shortages: tuple[ShortageReason, ...] = field(default_factory=tuple)
+
+    @property
+    def estimate_revision(self) -> int:
+        return self.plan.estimate_revision
+
+    def narrative(self) -> tuple[str, ...]:
+        lines: list[str] = [
+            f"plan {self.plan.plan_id} was based on estimate revision {self.plan.estimate_revision} "
+            f"(topology {self.plan.topology_version}, state version {self.plan.based_on_state_version}) "
+            f"at t={self.plan.created_at_s:g}s",
+        ]
+        for estimate in sorted(self.estimates, key=lambda item: item.region_id):
+            quota = self.plan.protection.quota_for(estimate.region_id) if self.plan.protection else None
+            if quota is not None:
+                lines.append(
+                    f"  {estimate.region_id}: class={quota.protection_class} confidence={estimate.confidence:.2f} "
+                    f"outlet={estimate.outlet_c:.2f}C current={quota.current_airflow:.2f} "
+                    f"floor={quota.floor_airflow:.2f} requested={quota.requested_airflow:.2f} "
+                    f"reserved={quota.reserved_airflow:.2f} reasons={','.join(estimate.reasons) or 'none'}"
+                )
+            else:
+                lines.append(
+                    f"  {estimate.region_id}: confidence={estimate.confidence:.2f} "
+                    f"outlet={estimate.outlet_c:.2f}C reasons={','.join(estimate.reasons) or 'none'}"
+                )
+        if self.shortages:
+            for shortage in self.shortages:
+                lines.append(f"  SHORTAGE {shortage.shortage_id}: {shortage.detail}")
+        else:
+            lines.append("  all protection quotas fit the shared channel capacities; plan is executable")
+        return tuple(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_dict(self)
+
+
 class RackThermService:
     """In-memory product service with explicit state boundaries."""
 
@@ -84,7 +162,9 @@ class RackThermService:
         self.executor = SimulationExecutor(snapshot, initial_airflow, execution_config)
         self.verifier = ForwardVerifier(snapshot, forward_config)
         self._last_estimates: tuple[Estimate, ...] = ()
+        self._estimate_revisions: dict[int, tuple[Estimate, ...]] = {}
         self._plans: dict[str, Plan] = {}
+        self._plan_basis: dict[str, tuple[Estimate, ...]] = {}
         self._receipts: dict[str, Receipt] = {}
 
     @classmethod
@@ -111,8 +191,19 @@ class RackThermService:
     def estimate(self, *, start_s: float, end_s: float) -> tuple[Estimate, ...]:
         observations = self.journal.between(start_s, end_s)
         projected = self.projection.project(observations)
-        self._last_estimates = self.estimator.estimate_window(projected, start_s=start_s, end_s=end_s)
-        return self._last_estimates
+        estimates = self.estimator.estimate_window(projected, start_s=start_s, end_s=end_s)
+        self._last_estimates = estimates
+        revision = max(item.revision for item in estimates)
+        # Keep every closed revision so an older plan can still be explained
+        # against the exact judgment it was made from after confidence recovers.
+        self._estimate_revisions[revision] = estimates
+        return estimates
+
+    def estimates_for_revision(self, revision: int) -> tuple[Estimate, ...]:
+        try:
+            return self._estimate_revisions[revision]
+        except KeyError as exc:
+            raise RackThermError(f"no archived estimates for revision {revision}") from exc
 
     def create_plan(self, *, now_s: float) -> Plan:
         if not self._last_estimates:
@@ -124,7 +215,23 @@ class RackThermService:
             created_at_s=now_s,
         )
         self._plans[plan.plan_id] = plan
+        # Pin the exact estimate snapshot the plan was judged against.
+        self._plan_basis[plan.plan_id] = self._last_estimates
         return plan
+
+    def explain_plan(self, plan_id: str) -> PlanExplanation:
+        """Return the retained basis and quota trace for any stored plan."""
+        try:
+            plan = self._plans[plan_id]
+        except KeyError as exc:
+            raise RackThermError(f"unknown plan: {plan_id}") from exc
+        basis = self._plan_basis.get(plan_id)
+        if basis is None:
+            basis = self._estimate_revisions.get(plan.estimate_revision, self._last_estimates)
+        if not basis:
+            raise RackThermError(f"plan {plan_id} has no retained estimate basis")
+        shortages = plan.protection.shortages if plan.protection is not None else ()
+        return PlanExplanation(plan=plan, estimates=basis, shortages=tuple(shortages))
 
     def execute(self, plan_id: str, *, now_s: float, fail_after: int | None = None) -> Receipt:
         try:
@@ -153,10 +260,13 @@ class RackThermService:
             receipt = self._receipts[receipt_id]
         except KeyError as exc:
             raise RackThermError(f"unknown plan or receipt: {exc.args[0]}") from exc
-        if not self._last_estimates:
+        basis = self._plan_basis.get(plan_id) or self._estimate_revisions.get(plan.estimate_revision)
+        if basis is None:
+            basis = self._last_estimates
+        if not basis:
             raise RackThermError("verification requires the plan's estimate window")
         return self.verifier.verify(
-            self._last_estimates, plan, receipt, self.executor.state.copy_airflow(), now_s=now_s
+            basis, plan, receipt, self.executor.state.copy_airflow(), now_s=now_s
         )
 
     def run_window(
@@ -166,12 +276,33 @@ class RackThermService:
         end_s: float,
         now_s: float,
         fail_after: int | None = None,
-    ) -> WorkflowResult:
+    ) -> WindowRun:
         estimates = self.estimate(start_s=start_s, end_s=end_s)
         plan = self.create_plan(now_s=now_s)
+        shortages = plan.protection.shortages if plan.protection is not None else ()
+        # Hard gate: a plan that cannot honor the class-separated protection
+        # quotas returns its traceable shortage and is never handed to the
+        # executor.  The executor's own feasibility validation remains as a
+        # second boundary for direct callers.
+        if shortages or not plan.feasible:
+            return WindowRun(
+                estimates=estimates,
+                plan=plan,
+                run_status="protection_shortage",
+                receipt=None,
+                verification=None,
+                shortages=tuple(shortages),
+            )
         receipt = self.execute(plan.plan_id, now_s=now_s, fail_after=fail_after)
         verification = self.verify(plan.plan_id, receipt.receipt_id, now_s=now_s)
-        return WorkflowResult(estimates, plan, receipt, verification)
+        return WindowRun(
+            estimates=estimates,
+            plan=plan,
+            run_status="executed",
+            receipt=receipt,
+            verification=verification,
+            shortages=(),
+        )
 
     def status(self) -> dict[str, Any]:
         return {
