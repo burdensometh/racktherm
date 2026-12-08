@@ -1,3 +1,36 @@
 from .forward import ForwardConfig, ForwardVerifier
+from .recirculation import (
+    CONTRACT_ALGORITHM_ID,
+    DIRECT_SOLVE_ALGORITHM_ID,
+    SIMULATION_ALGORITHM_ID,
+    DelayLine,
+    DelayLineForwardModel,
+    DelayLineTrajectory,
+    IndependentContract,
+    RecirculationContractVerifier,
+    RecirculationCrossCheck,
+    RecirculationVerifier,
+    cross_check_recirculation,
+    delay_fidelity_probe,
+    direct_window_solve,
+    tarjan_contract,
+)
 
-__all__ = ["ForwardConfig", "ForwardVerifier"]
+__all__ = [
+    "ForwardConfig",
+    "ForwardVerifier",
+    "CONTRACT_ALGORITHM_ID",
+    "DIRECT_SOLVE_ALGORITHM_ID",
+    "SIMULATION_ALGORITHM_ID",
+    "DelayLine",
+    "DelayLineForwardModel",
+    "DelayLineTrajectory",
+    "IndependentContract",
+    "RecirculationContractVerifier",
+    "RecirculationCrossCheck",
+    "RecirculationVerifier",
+    "cross_check_recirculation",
+    "delay_fidelity_probe",
+    "direct_window_solve",
+    "tarjan_contract",
+]

@@ -164,11 +164,15 @@ class AirflowGraph:
             raise RackThermError(f"incoming mixing weights exceed one: {overflow}")
 
     def topological_order(self) -> tuple[str, ...]:
-        """Return a deterministic order, rejecting directed recirculation.
+        """Return a deterministic order, rejecting every directed cycle.
 
-        The baseline estimator treats delayed recirculation as a separate
-        future capability.  Rejecting a cycle prevents an arbitrary iteration
-        order from becoming a hidden physical contract.
+        This strict acyclic order is the baseline contract for callers that
+        only support one-pass propagation.  Delay-broken recirculation loops
+        (cycles containing at least one positive-``delay_s`` edge) are
+        supported by :func:`racktherm.topology.recirculation.analyze_recirculation`
+        and the estimation solver; zero-delay algebraic loops are rejected
+        there as well.  Rejecting any cycle here keeps this low-level ordering
+        primitive's historical contract unchanged.
         """
         indegree = {region_id: 0 for region_id in self._regions}
         outgoing: dict[str, list[str]] = {region_id: [] for region_id in self._regions}

@@ -8,14 +8,26 @@ from .model import (
     Plan,
     Position,
     Receipt,
+    RecirculationTrace,
     Region,
     Sensor,
     VerificationReport,
 )
+from .topology import (
+    AlgebraicLoopError,
+    RecirculationContract,
+    RecirculationKind,
+    analyze_recirculation,
+)
+from .verification import RecirculationContractVerifier, RecirculationCrossCheck
 
 __all__ = [
     "Action", "Estimate", "Observation", "Plan", "Position", "Receipt",
-    "Region", "Sensor", "VerificationReport", "RackThermService",
+    "RecirculationTrace", "Region", "Sensor", "VerificationReport",
+    "RackThermService",
+    "AlgebraicLoopError", "RecirculationContract", "RecirculationKind",
+    "analyze_recirculation",
+    "RecirculationContractVerifier", "RecirculationCrossCheck",
 ]
 
 __version__ = "0.1.0"

@@ -54,13 +54,14 @@ class ForwardVerifier:
         airflow_after: Mapping[str, float],
         *,
         now_s: float,
+        extra_constraints: Iterable[ConstraintResult] = (),
     ) -> VerificationReport:
         by_region = {item.region_id: item for item in estimates}
         if set(by_region) != set(self.snapshot.regions):
             raise RackThermError("verification requires one estimate per region")
         if receipt.plan_id != plan.plan_id:
             raise RackThermError("receipt and plan identity differ")
-        constraints: list[ConstraintResult] = []
+        constraints: list[ConstraintResult] = list(extra_constraints)
         if self.config.strict_receipt:
             expected = {item.region_id for item in plan.actions}
             applied = set(receipt.applied_region_ids)

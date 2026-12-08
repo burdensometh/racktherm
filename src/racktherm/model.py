@@ -171,6 +171,45 @@ class Projection:
 
 
 @dataclass(frozen=True, slots=True)
+class RecirculationTrace:
+    """Evidence for one region's participation in delay-broken recirculation.
+
+    All fields are plain JSON-safe values so an estimate retains the exact
+    cyclic-inference contract that produced it.  ``cyclic_depth`` counts
+    feedback-cycle edge hops in the region's backward inference closure;
+    ``confidence_factor`` is the multiplicative decay applied for those
+    hops (``1.0`` when the region's inlet was directly observed).
+    """
+
+    contract_kind: str
+    cyclic_depth: int
+    cycle_count: int
+    recirculation_share: float
+    history_share: float
+    confidence_factor: float
+    converged: bool
+    iterations: int
+    residual_c: float
+    cycle_gain: float
+    contract_signature: str = ""
+
+    def __post_init__(self) -> None:
+        for name in (
+            "recirculation_share", "history_share", "confidence_factor",
+            "residual_c", "cycle_gain",
+        ):
+            require_finite(name, getattr(self, name))
+        if self.cyclic_depth < 0 or self.cycle_count < 0 or self.iterations < 0:
+            raise RackThermError("recirculation trace counters cannot be negative")
+        if not 0.0 <= self.confidence_factor <= 1.0:
+            raise RackThermError("recirculation confidence factor must lie in [0, 1]")
+        if not 0.0 <= self.recirculation_share <= 1.0 + 1e-12:
+            raise RackThermError("recirculation share must lie in [0, 1]")
+        if not 0.0 <= self.history_share <= 1.0 + 1e-12:
+            raise RackThermError("history share must lie in [0, 1]")
+
+
+@dataclass(frozen=True, slots=True)
 class Estimate:
     region_id: str
     window_start_s: float
@@ -184,6 +223,7 @@ class Estimate:
     topology_version: int
     revision: int = 1
     reasons: tuple[str, ...] = ()
+    recirculation: RecirculationTrace | None = None
 
     def __post_init__(self) -> None:
         if self.window_start_s >= self.window_end_s:

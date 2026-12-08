@@ -13,7 +13,7 @@ from .model import Channel, Estimate, Observation, Plan, RackThermError, Receipt
 from .policy import AirflowPlanner, PlannerConfig
 from .sensing import ObservationJournal, SensorRegistry, decode_layout, decode_observation
 from .topology import AirflowEdge, AirflowGraph, ProjectionIndex, TopologySnapshot
-from .verification import ForwardConfig, ForwardVerifier
+from .verification import ForwardConfig, ForwardVerifier, RecirculationContractVerifier, RecirculationCrossCheck
 
 
 def topology_from_document(document: Mapping[str, Any]) -> TopologySnapshot:
@@ -55,6 +55,7 @@ class WorkflowResult:
     plan: Plan
     receipt: Receipt
     verification: VerificationReport
+    recirculation: RecirculationCrossCheck | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return to_dict(self)
@@ -83,7 +84,10 @@ class RackThermService:
         self.planner = AirflowPlanner(snapshot, planner_config)
         self.executor = SimulationExecutor(snapshot, initial_airflow, execution_config)
         self.verifier = ForwardVerifier(snapshot, forward_config)
+        self.recirc_verifier = RecirculationContractVerifier(snapshot)
         self._last_estimates: tuple[Estimate, ...] = ()
+        self._last_recirculation: object | None = None
+        self._last_cross_check: RecirculationCrossCheck | None = None
         self._plans: dict[str, Plan] = {}
         self._receipts: dict[str, Receipt] = {}
 
@@ -112,6 +116,8 @@ class RackThermService:
         observations = self.journal.between(start_s, end_s)
         projected = self.projection.project(observations)
         self._last_estimates = self.estimator.estimate_window(projected, start_s=start_s, end_s=end_s)
+        self._last_recirculation = self.estimator.last_recirculation
+        self._last_cross_check = None
         return self._last_estimates
 
     def create_plan(self, *, now_s: float) -> Plan:
@@ -155,8 +161,24 @@ class RackThermService:
             raise RackThermError(f"unknown plan or receipt: {exc.args[0]}") from exc
         if not self._last_estimates:
             raise RackThermError("verification requires the plan's estimate window")
+        airflow_after = self.executor.state.copy_airflow()
+        # Independent algorithm re-checks the same direction and delay
+        # contract the estimator used; its constraints join the report so a
+        # contract mismatch can fail verification and trigger rollback.
+        cross_check = self.recirc_verifier.cross_check(
+            self._last_estimates,
+            expected_contract=self.estimator.contract,
+            resolution=self._last_recirculation,
+            airflow_after=airflow_after,
+        )
+        self._last_cross_check = cross_check
         return self.verifier.verify(
-            self._last_estimates, plan, receipt, self.executor.state.copy_airflow(), now_s=now_s
+            self._last_estimates,
+            plan,
+            receipt,
+            airflow_after,
+            now_s=now_s,
+            extra_constraints=cross_check.constraints,
         )
 
     def run_window(
@@ -171,7 +193,13 @@ class RackThermService:
         plan = self.create_plan(now_s=now_s)
         receipt = self.execute(plan.plan_id, now_s=now_s, fail_after=fail_after)
         verification = self.verify(plan.plan_id, receipt.receipt_id, now_s=now_s)
-        return WorkflowResult(estimates, plan, receipt, verification)
+        return WorkflowResult(
+            estimates,
+            plan,
+            receipt,
+            verification,
+            recirculation=self._last_cross_check,
+        )
 
     def status(self) -> dict[str, Any]:
         return {
