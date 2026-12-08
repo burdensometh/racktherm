@@ -70,6 +70,28 @@ class SimulationExecutor:
         self.state = SimulationState(snapshot.version, 0, initial)
         self._lock = RLock()
 
+    def update_topology(self, snapshot: TopologySnapshot) -> None:
+        """Adopt a newer snapshot without losing execution state.
+
+        Adoption supports location renames and device replacements: the region
+        set must be identical, and each region's deployment must be monotonic
+        (same device at the same generation, or a strictly newer generation).
+        Published plans are not invalidated by adoption itself; each action is
+        revalidated materially at execution time, so a rename still locates
+        the same target while a replaced device rejects unexecuted actions.
+        """
+        with self._lock:
+            if set(snapshot.regions) != set(self.snapshot.regions):
+                raise RackThermError("topology adoption requires an identical region set")
+            for region_id, current in self.snapshot.deployments.items():
+                updated = snapshot.deployments[region_id]
+                if updated.generation < current.generation or (
+                    updated.generation == current.generation and updated.device_id != current.device_id
+                ):
+                    raise RackThermError(f"deployment history regressed for region: {region_id}")
+            self.snapshot = snapshot
+            self.state.topology_version = snapshot.version
+
     def execute(self, plan: Plan, *, now_s: float, fail_after: int | None = None) -> Receipt:
         with self._lock:
             previous_receipt = self.state.applied_plans.get(plan.plan_id)
@@ -87,7 +109,13 @@ class SimulationExecutor:
                 )
             rejection = self._validate_plan(plan)
             if rejection:
-                receipt = self._receipt(plan, PlanStatus.REJECTED, self.state.version, self.state.version, (), now_s, rejection)
+                # A terminal rejection still attributes any actions applied
+                # before the interruption to the device they ran on.
+                inflight = self.state.inflight_plans.pop(plan.plan_id, ())
+                receipt = self._receipt(
+                    plan, PlanStatus.REJECTED, self.state.version, self.state.version,
+                    inflight, now_s, rejection,
+                )
                 self.state.applied_plans[plan.plan_id] = receipt
                 return receipt
             if fail_after is not None and fail_after < 0:
@@ -135,16 +163,26 @@ class SimulationExecutor:
                 raise RackThermError("receipt does not belong to plan")
             if receipt.status not in {PlanStatus.APPLIED, PlanStatus.PARTIAL}:
                 raise RackThermError("only applied or partial plans can be rolled back")
+            # Validate every applied action before touching state.  Rollback
+            # follows the executed target recorded in the receipt; once that
+            # device has been replaced, its successor must not be modified.
+            for applied in receipt.applied:
+                action = applied.action
+                deployment = self.snapshot.deployments.get(action.region_id)
+                if deployment != action.target:
+                    raise RackThermError(
+                        f"cannot rollback {action.region_id}; its executed target is no longer deployed"
+                    )
+                current = self.state.airflow[action.region_id]
+                if not math.isclose(current, action.after, abs_tol=1e-12):
+                    raise RackThermError(
+                        f"cannot rollback {action.region_id}; current state no longer matches applied plan"
+                    )
             before_version = self.state.version
             reversed_actions: list[AppliedAction] = []
             for ordinal, applied in enumerate(reversed(receipt.applied)):
                 action = applied.action
-                expected_current = action.after
                 current = self.state.airflow[action.region_id]
-                if not math.isclose(current, expected_current, abs_tol=1e-12):
-                    raise RackThermError(
-                        f"cannot rollback {action.region_id}; current state no longer matches applied plan"
-                    )
                 baseline = plan.baseline_airflow.get(action.region_id, action.before)
                 reverse = Action(
                     region_id=action.region_id,
@@ -153,6 +191,7 @@ class SimulationExecutor:
                     after=baseline,
                     reason=f"rollback of {plan.plan_id}",
                     channel_id=action.channel_id,
+                    target_generation=action.target_generation,
                 )
                 self.state.airflow[action.region_id] = baseline
                 reversed_actions.append(AppliedAction(reverse, now_s, ordinal))
@@ -167,8 +206,6 @@ class SimulationExecutor:
     def _validate_plan(self, plan: Plan) -> str | None:
         if not plan.feasible:
             return "infeasible plan cannot execute"
-        if plan.topology_version != self.state.topology_version:
-            return "plan topology version is stale"
         if plan.based_on_state_version != self.state.version and plan.plan_id not in self.state.inflight_plans:
             return "plan was based on a stale execution state"
         inflight_regions = {
@@ -178,8 +215,12 @@ class SimulationExecutor:
             region = self.snapshot.regions.get(action.region_id)
             if region is None:
                 return f"plan references unknown region: {action.region_id}"
-            if action.fan_id != region.fan_id:
-                return f"fan identity does not match region: {action.region_id}"
+            # The action is bound to the exact device deployment it was
+            # planned against.  A location rename keeps the deployment and
+            # still locates the same target; a replacement does not.
+            deployment = self.snapshot.deployments.get(action.region_id)
+            if deployment != action.target:
+                return f"action target is not the deployed device: {action.region_id}"
             current = self.state.airflow[action.region_id]
             expected = action.after if action.region_id in inflight_regions else action.before
             if not math.isclose(current, expected, abs_tol=1e-12):

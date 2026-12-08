@@ -45,7 +45,10 @@ def topology_from_document(document: Mapping[str, Any]) -> TopologySnapshot:
     # internal edit count is replaced by that revision while retaining an
     # identity over the actual content.
     if version_hint != snapshot.version:
-        snapshot = TopologySnapshot(version_hint, snapshot.regions, snapshot.edges, snapshot.channels, snapshot.identity)
+        snapshot = TopologySnapshot(
+            version_hint, snapshot.regions, snapshot.edges, snapshot.channels,
+            snapshot.identity, snapshot.deployments,
+        )
     return snapshot
 
 
@@ -126,6 +129,28 @@ class RackThermService:
         self._plans[plan.plan_id] = plan
         return plan
 
+    def update_topology(self, snapshot: TopologySnapshot) -> None:
+        """Adopt a renamed or device-replaced topology across the service.
+
+        Execution state, region memory and published plans are retained.  A
+        location rename keeps every published plan's target resolvable; a fan
+        replacement advances the deployment generation so unexecuted actions
+        pinned to the previous device are rejected and must be re-planned.
+        Estimates are dropped because they are bound to the prior topology.
+        """
+        projection = ProjectionIndex(snapshot, self.registry)
+        self.executor.update_topology(snapshot)
+        self.snapshot = snapshot
+        self.projection = projection
+        self.estimator.adopt_topology(snapshot)
+        self.planner.adopt_topology(snapshot)
+        self.verifier.adopt_topology(snapshot)
+        self._last_estimates = ()
+
+    def replace_fan(self, region_id: str, new_fan_id: str) -> None:
+        """Record a fan replacement; the business region itself is unchanged."""
+        self.update_topology(self.snapshot.with_fan_replacement(region_id, new_fan_id))
+
     def execute(self, plan_id: str, *, now_s: float, fail_after: int | None = None) -> Receipt:
         try:
             plan = self._plans[plan_id]
@@ -184,6 +209,10 @@ class RackThermService:
             "estimate_revision": self.estimator.revision,
             "execution_state_version": self.executor.state.version,
             "airflow": self.executor.state.copy_airflow(),
+            "deployments": {
+                region_id: to_dict(deployment)
+                for region_id, deployment in sorted(self.snapshot.deployments.items())
+            },
         }
 
 

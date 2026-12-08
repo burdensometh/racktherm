@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -9,7 +10,7 @@ from racktherm.api import RackThermService, load_json, load_jsonl, topology_from
 from racktherm.estimation import Estimator, EstimatorConfig
 from racktherm.execution import SimulationExecutor
 from racktherm.model import (
-    Action, Channel, Estimate, Observation, Plan, PlanStatus, Position, Quality,
+    Action, Channel, Estimate, FanDeployment, Observation, Plan, PlanStatus, Position, Quality,
     RackThermError, Region, Sensor, SensorKind, VerificationStatus,
 )
 from racktherm.policy import AirflowPlanner, PlannerConfig, exhaustive_plan
@@ -302,6 +303,218 @@ class EndToEndTests(unittest.TestCase):
         service.ingest(load_jsonl(ROOT / "samples/readings-v1.jsonl"))
         values = service.estimate(start_s=0, end_s=60)
         self.assertEqual({item.region_id for item in values}, {"rack-a-low", "rack-a-high", "rack-b-low"})
+
+
+class DeploymentTests(unittest.TestCase):
+    """Target pinning across renames and device replacements."""
+
+    def _executor_and_plan(self, snapshot, outlet=(40.0, 40.0, 40.0)):
+        executor = SimulationExecutor(snapshot, {"a": 0.4, "b": 0.4, "c": 0.4})
+        plan = AirflowPlanner(snapshot).plan(
+            estimate_fixture(snapshot, outlet=outlet), executor.state.copy_airflow(),
+            state_version=executor.state.version, created_at_s=60,
+        )
+        return executor, plan
+
+    def test_action_pins_target_device_and_generation(self):
+        _, snapshot = graph_fixture()
+        _, plan = self._executor_and_plan(snapshot)
+        self.assertTrue(plan.actions)
+        for action in plan.actions:
+            self.assertEqual(action.target, FanDeployment(action.fan_id, 1))
+            self.assertEqual(action.target, snapshot.deployments[action.region_id])
+
+    def test_location_rename_still_locates_same_target(self):
+        graph, snapshot = graph_fixture()
+        executor, plan = self._executor_and_plan(snapshot)
+        graph.upsert_region(replace(snapshot.regions["a"], rack="rack-a-east"))
+        renamed = graph.snapshot()
+        self.assertEqual(renamed.version, snapshot.version + 1)
+        self.assertEqual(renamed.deployments, snapshot.deployments)
+        executor.update_topology(renamed)
+        receipt = executor.execute(plan, now_s=61)
+        self.assertEqual(receipt.status, PlanStatus.APPLIED)
+        expected = dict(plan.baseline_airflow)
+        expected.update({action.region_id: action.after for action in plan.actions})
+        self.assertEqual(executor.state.copy_airflow(), expected)
+
+    def test_replacement_rejects_unexecuted_actions(self):
+        _, snapshot = graph_fixture()
+        executor, plan = self._executor_and_plan(snapshot)
+        executor.update_topology(snapshot.with_fan_replacement("b", "fb-2"))
+        receipt = executor.execute(plan, now_s=61)
+        self.assertEqual(receipt.status, PlanStatus.REJECTED)
+        self.assertIn("target", receipt.rejected_reason)
+        self.assertEqual(receipt.applied, ())
+        self.assertEqual(executor.state.copy_airflow(), {"a": 0.4, "b": 0.4, "c": 0.4})
+
+    def test_partial_receipt_attributes_applied_actions_to_original_device(self):
+        _, snapshot = graph_fixture()
+        executor, plan = self._executor_and_plan(snapshot)
+        partial = executor.execute(plan, now_s=61, fail_after=1)
+        self.assertEqual(partial.status, PlanStatus.PARTIAL)
+        applied_region = partial.applied_region_ids[0]
+        pending = [action.region_id for action in plan.actions if action.region_id != applied_region]
+        executor.update_topology(snapshot.with_fan_replacement(pending[0], "fx-2"))
+        receipt = executor.resume(plan, now_s=62)
+        self.assertEqual(receipt.status, PlanStatus.REJECTED)
+        # The interruption record keeps the already-applied action pinned to
+        # the device it ran on; the pending action is never executed.
+        self.assertEqual(receipt.applied_region_ids, (applied_region,))
+        self.assertEqual(receipt.applied[0].action.target, FanDeployment(f"f{applied_region}", 1))
+        self.assertEqual(executor.state.airflow[applied_region], 0.6)
+        self.assertEqual(executor.state.airflow[pending[0]], 0.4)
+
+    def test_replacement_of_already_applied_region_rejects_resume(self):
+        _, snapshot = graph_fixture()
+        executor, plan = self._executor_and_plan(snapshot)
+        partial = executor.execute(plan, now_s=61, fail_after=1)
+        applied_region = partial.applied_region_ids[0]
+        executor.update_topology(snapshot.with_fan_replacement(applied_region, "fx-2"))
+        receipt = executor.resume(plan, now_s=62)
+        self.assertEqual(receipt.status, PlanStatus.REJECTED)
+        self.assertEqual(receipt.applied_region_ids, (applied_region,))
+        self.assertEqual(receipt.applied[0].action.target, FanDeployment(f"f{applied_region}", 1))
+
+    def test_rollback_cannot_move_to_replacement_device(self):
+        _, snapshot = graph_fixture()
+        executor, plan = self._executor_and_plan(snapshot)
+        receipt = executor.execute(plan, now_s=61)
+        self.assertEqual(receipt.status, PlanStatus.APPLIED)
+        executor.update_topology(snapshot.with_fan_replacement("b", "fb-2"))
+        # The receipt still attributes the effects to the original device.
+        self.assertEqual(
+            {item.action.target for item in receipt.applied},
+            {FanDeployment("fa", 1), FanDeployment("fb", 1), FanDeployment("fc", 1)},
+        )
+        with self.assertRaises(RackThermError):
+            executor.rollback(plan, receipt, now_s=62)
+        self.assertEqual(executor.state.airflow["b"], 0.6)
+
+    def test_rollback_pins_executed_target(self):
+        _, snapshot = graph_fixture()
+        executor, plan = self._executor_and_plan(snapshot)
+        receipt = executor.execute(plan, now_s=61)
+        rolled_back = executor.rollback(plan, receipt, now_s=62)
+        self.assertEqual(rolled_back.status, PlanStatus.ROLLED_BACK)
+        for item in rolled_back.applied:
+            self.assertEqual(item.action.target, FanDeployment(item.action.fan_id, 1))
+        self.assertEqual(executor.state.copy_airflow(), {"a": 0.4, "b": 0.4, "c": 0.4})
+
+    def test_verification_refuses_replaced_target(self):
+        _, snapshot = graph_fixture()
+        executor, plan = self._executor_and_plan(snapshot)
+        estimates = estimate_fixture(snapshot, outlet=(40, 40, 40))
+        receipt = executor.execute(plan, now_s=61)
+        verifier = ForwardVerifier(snapshot)
+        verifier.verify(estimates, plan, receipt, executor.state.copy_airflow(), now_s=62)
+        verifier.adopt_topology(snapshot.with_fan_replacement("b", "fb-2"))
+        with self.assertRaisesRegex(RackThermError, "replaced device"):
+            verifier.verify(estimates, plan, receipt, executor.state.copy_airflow(), now_s=63)
+
+    def test_verification_rollback_plan_keeps_original_target(self):
+        _, snapshot = graph_fixture()
+        executor = SimulationExecutor(snapshot, {"a": 0.4, "b": 0.4, "c": 0.4})
+        estimates = estimate_fixture(snapshot, outlet=(60, 60, 60))
+        plan = AirflowPlanner(snapshot).plan(estimates, executor.state.copy_airflow(), state_version=0, created_at_s=60)
+        receipt = executor.execute(plan, now_s=61)
+        report = ForwardVerifier(snapshot, ForwardConfig(duration_s=60)).verify(
+            estimates, plan, receipt, executor.state.copy_airflow(), now_s=62
+        )
+        self.assertEqual(report.status, VerificationStatus.FAIL)
+        self.assertIsNotNone(report.rollback)
+        for action in report.rollback.actions:
+            self.assertEqual(action.target, FanDeployment(action.fan_id, 1))
+        executor.update_topology(snapshot.with_fan_replacement("a", "fa-2"))
+        rejected = executor.execute(report.rollback, now_s=63)
+        self.assertEqual(rejected.status, PlanStatus.REJECTED)
+
+    def test_replanned_after_replacement_pins_new_generation(self):
+        _, snapshot = graph_fixture()
+        executor, plan = self._executor_and_plan(snapshot)
+        replaced = snapshot.with_fan_replacement("b", "fb-2")
+        executor.update_topology(replaced)
+        self.assertEqual(executor.execute(plan, now_s=61).status, PlanStatus.REJECTED)
+        replanned = AirflowPlanner(replaced).plan(
+            estimate_fixture(replaced, outlet=(40, 40, 40)), executor.state.copy_airflow(),
+            state_version=executor.state.version, created_at_s=62,
+        )
+        targets = {action.region_id: action.target for action in replanned.actions}
+        self.assertEqual(targets["b"], FanDeployment("fb-2", 2))
+        self.assertEqual(targets["c"], FanDeployment("fc", 1))
+        receipt = executor.execute(replanned, now_s=63)
+        self.assertEqual(receipt.status, PlanStatus.APPLIED)
+
+    def test_deployment_regression_rejected(self):
+        _, snapshot = graph_fixture()
+        executor, _ = self._executor_and_plan(snapshot)
+        foreign = AirflowGraph([
+            region("a", 0, 10, "fa", 1800), region("b", 10, 20, "fb-x", 2000),
+            region("c", 20, 30, "fc", 1400),
+        ]).snapshot()
+        with self.assertRaisesRegex(RackThermError, "regressed"):
+            executor.update_topology(foreign)
+        grown = snapshot.with_region(region("d", 30, 40, "fd"))
+        with self.assertRaisesRegex(RackThermError, "region set"):
+            executor.update_topology(grown)
+
+    def test_upsert_fan_change_requires_replace_fan(self):
+        graph, snapshot = graph_fixture()
+        with self.assertRaisesRegex(RackThermError, "replace_fan"):
+            graph.upsert_region(replace(snapshot.regions["b"], fan_id="fb-x"))
+        deployment = graph.replace_fan("b", "fb-2")
+        self.assertEqual(deployment, FanDeployment("fb-2", 2))
+        updated = graph.snapshot()
+        self.assertEqual(updated.regions["b"].fan_id, "fb-2")
+        self.assertEqual(updated.regions["b"].device_heat_w, snapshot.regions["b"].device_heat_w)
+        self.assertEqual(updated.deployments["b"], FanDeployment("fb-2", 2))
+        self.assertEqual(updated.deployments["a"], FanDeployment("fa", 1))
+
+
+class ServiceDeploymentTests(unittest.TestCase):
+    """End-to-end rename and replacement flows through the service."""
+
+    def _service(self):
+        _, snapshot = graph_fixture()
+        service = RackThermService(snapshot, registry_fixture())
+        observations = []
+        for event_time, sequence in ((10, 1), (70, 2)):
+            for sensor_id, temperature in (
+                ("ai", 25), ("ao", 40), ("bi", 25), ("bo", 40), ("ci", 25), ("co", 40),
+            ):
+                observations.append(Observation(sensor_id, sequence, event_time, event_time, temperature))
+        service.ingest(observations)
+        return service
+
+    def test_service_rename_keeps_plan_executable(self):
+        service = self._service()
+        service.estimate(start_s=0, end_s=60)
+        plan = service.create_plan(now_s=60)
+        self.assertTrue(plan.actions)
+        renamed = service.snapshot
+        for region_id in ("a", "b", "c"):
+            renamed = renamed.with_region(replace(renamed.regions[region_id], rack="r1-east"))
+        for sensor in service.registry.all():
+            service.registry.upsert(replace(sensor, position=replace(sensor.position, rack="r1-east")))
+        service.update_topology(renamed)
+        receipt = service.execute(plan.plan_id, now_s=61)
+        self.assertEqual(receipt.status, PlanStatus.APPLIED)
+        self.assertEqual(service.executor.state.copy_airflow(), {"a": 0.4, "b": 0.4, "c": 0.4})
+
+    def test_service_replace_fan_rejects_then_replans(self):
+        service = self._service()
+        service.estimate(start_s=0, end_s=60)
+        plan = service.create_plan(now_s=60)
+        service.replace_fan("b", "fb-2")
+        self.assertEqual(service.status()["deployments"]["b"], {"device_id": "fb-2", "generation": 2})
+        rejected = service.execute(plan.plan_id, now_s=61)
+        self.assertEqual(rejected.status, PlanStatus.REJECTED)
+        service.estimate(start_s=60, end_s=120)
+        replanned = service.create_plan(now_s=70)
+        targets = {action.region_id: action.target for action in replanned.actions}
+        self.assertEqual(targets["b"], FanDeployment("fb-2", 2))
+        receipt = service.execute(replanned.plan_id, now_s=71)
+        self.assertEqual(receipt.status, PlanStatus.APPLIED)
 
 
 if __name__ == "__main__":

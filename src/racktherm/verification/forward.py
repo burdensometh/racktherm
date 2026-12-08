@@ -46,6 +46,11 @@ class ForwardVerifier:
         self.config = config or ForwardConfig()
         self._incoming = incoming_edges(snapshot)
 
+    def adopt_topology(self, snapshot: TopologySnapshot) -> None:
+        """Rebind to a newer snapshot (rename or replacement)."""
+        self.snapshot = snapshot
+        self._incoming = incoming_edges(snapshot)
+
     def verify(
         self,
         estimates: Iterable[Estimate],
@@ -60,6 +65,16 @@ class ForwardVerifier:
             raise RackThermError("verification requires one estimate per region")
         if receipt.plan_id != plan.plan_id:
             raise RackThermError("receipt and plan identity differ")
+        # Verification follows the executed target recorded in the receipt.
+        # If that device has since been replaced, the current state belongs to
+        # the successor and must not be attributed to the original target.
+        for applied in receipt.applied:
+            deployment = self.snapshot.deployments.get(applied.action.region_id)
+            if deployment != applied.action.target:
+                raise RackThermError(
+                    f"receipt target is no longer deployed: {applied.action.region_id}; "
+                    "refusing to attribute current state to a replaced device"
+                )
         constraints: list[ConstraintResult] = []
         if self.config.strict_receipt:
             expected = {item.region_id for item in plan.actions}
@@ -205,6 +220,7 @@ class ForwardVerifier:
                 after=baseline,
                 reason=f"verification rollback for {plan.plan_id}",
                 channel_id=action.channel_id,
+                target_generation=action.target_generation,
             ))
         body = {"failed": plan.plan_id, "receipt": receipt.receipt_id, "actions": [(a.region_id, a.after) for a in actions]}
         return Plan(

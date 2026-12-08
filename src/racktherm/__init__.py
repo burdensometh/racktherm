@@ -4,6 +4,7 @@ from .api import RackThermService
 from .model import (
     Action,
     Estimate,
+    FanDeployment,
     Observation,
     Plan,
     Position,
@@ -14,8 +15,8 @@ from .model import (
 )
 
 __all__ = [
-    "Action", "Estimate", "Observation", "Plan", "Position", "Receipt",
-    "Region", "Sensor", "VerificationReport", "RackThermService",
+    "Action", "Estimate", "FanDeployment", "Observation", "Plan", "Position",
+    "Receipt", "Region", "Sensor", "VerificationReport", "RackThermService",
 ]
 
 __version__ = "0.1.0"

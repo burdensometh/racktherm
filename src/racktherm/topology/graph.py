@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import math
 from typing import Iterable, Mapping
 
-from racktherm.model import Channel, RackThermError, Region, canonical_json
+from racktherm.model import Channel, FanDeployment, RackThermError, Region, canonical_json
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +27,50 @@ class AirflowEdge:
             raise RackThermError("edge delay must be non-negative and finite")
 
 
+def _identity_body(
+    version: int,
+    regions: Mapping[str, Region],
+    edges: tuple[AirflowEdge, ...],
+    channels: Mapping[str, Channel],
+    deployments: Mapping[str, FanDeployment],
+) -> dict:
+    return {
+        "version": version,
+        "regions": [
+            {
+                "id": region.region_id, "rack": region.rack, "u": [region.u_min, region.u_max],
+                "capacity": region.heat_capacity_j_per_c, "loss": region.thermal_loss_w_per_c,
+                "limits": [region.max_inlet_c, region.max_outlet_c], "heat": region.device_heat_w,
+                "fan": region.fan_id, "airflow": [region.min_airflow, region.max_airflow],
+            }
+            for region in regions.values()
+        ],
+        "edges": [
+            [edge.source, edge.target, edge.mixing_weight, edge.delay_s, edge.channel_id]
+            for edge in edges
+        ],
+        "channels": [
+            [channel.channel_id, channel.capacity, sorted(channel.region_weights.items())]
+            for channel in channels.values()
+        ],
+        "deployments": [
+            [region_id, deployment.device_id, deployment.generation]
+            for region_id, deployment in sorted(deployments.items())
+        ],
+    }
+
+
+def snapshot_identity(
+    version: int,
+    regions: Mapping[str, Region],
+    edges: tuple[AirflowEdge, ...],
+    channels: Mapping[str, Channel],
+    deployments: Mapping[str, FanDeployment],
+) -> str:
+    body = _identity_body(version, regions, edges, channels, deployments)
+    return sha256(canonical_json(body).encode()).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class TopologySnapshot:
     version: int
@@ -34,6 +78,14 @@ class TopologySnapshot:
     edges: tuple[AirflowEdge, ...]
     channels: Mapping[str, Channel]
     identity: str
+    deployments: Mapping[str, FanDeployment]
+
+    def __post_init__(self) -> None:
+        if set(self.deployments) != set(self.regions):
+            raise RackThermError("deployments must cover exactly the topology regions")
+        for region_id, deployment in self.deployments.items():
+            if deployment.device_id != self.regions[region_id].fan_id:
+                raise RackThermError(f"deployment device does not match region fan: {region_id}")
 
     def region(self, region_id: str) -> Region:
         try:
@@ -44,6 +96,64 @@ class TopologySnapshot:
     @property
     def fan_regions(self) -> Mapping[str, str]:
         return {region.fan_id: region.region_id for region in self.regions.values()}
+
+    def _derive(
+        self,
+        regions: Mapping[str, Region],
+        deployments: Mapping[str, FanDeployment],
+    ) -> "TopologySnapshot":
+        version = self.version + 1
+        regions = dict(sorted(regions.items()))
+        deployments = dict(sorted(deployments.items()))
+        identity = snapshot_identity(version, regions, self.edges, self.channels, deployments)
+        return TopologySnapshot(version, regions, self.edges, self.channels, identity, deployments)
+
+    def with_region(self, region: Region) -> "TopologySnapshot":
+        """Return a snapshot with one region updated, keeping its deployment.
+
+        This is the rename path: a location (rack) or thermal-contract change
+        keeps the region identity and the deployed device, so plans published
+        against the previous snapshot still locate the same target.  Changing
+        the fan itself is a replacement and must go through
+        :meth:`with_fan_replacement` so the deployment generation advances.
+        """
+        previous = self.regions.get(region.region_id)
+        if previous == region:
+            return self
+        if previous is not None and previous.fan_id != region.fan_id:
+            raise RackThermError(
+                f"region fan cannot change here: {region.region_id}; use with_fan_replacement"
+            )
+        if any(other.fan_id == region.fan_id and other.region_id != region.region_id for other in self.regions.values()):
+            raise RackThermError(f"fan belongs to more than one region: {region.fan_id}")
+        regions = dict(self.regions)
+        regions[region.region_id] = region
+        deployments = dict(self.deployments)
+        if previous is None:
+            deployments[region.region_id] = FanDeployment(region.fan_id, 1)
+        return self._derive(regions, deployments)
+
+    def with_fan_replacement(self, region_id: str, new_fan_id: str) -> "TopologySnapshot":
+        """Return a snapshot with a replacement device at the region's slot.
+
+        The business region is untouched; only the deployed device and its
+        generation change.  Plans pinned to the previous generation therefore
+        stop matching the deployment instead of being reinterpreted onto the
+        replacement.
+        """
+        region = self.region(region_id)
+        if not new_fan_id:
+            raise RackThermError("replacement fan identity is required")
+        current = self.deployments[region_id]
+        if new_fan_id == current.device_id:
+            raise RackThermError(f"device is already deployed at region: {region_id}")
+        if any(other.fan_id == new_fan_id and other.region_id != region_id for other in self.regions.values()):
+            raise RackThermError(f"fan belongs to more than one region: {new_fan_id}")
+        regions = dict(self.regions)
+        regions[region_id] = replace(region, fan_id=new_fan_id)
+        deployments = dict(self.deployments)
+        deployments[region_id] = FanDeployment(new_fan_id, current.generation + 1)
+        return self._derive(regions, deployments)
 
 
 class AirflowGraph:
@@ -56,6 +166,7 @@ class AirflowGraph:
         channels: Iterable[Channel] = (),
     ) -> None:
         self._regions: dict[str, Region] = {}
+        self._deployments: dict[str, FanDeployment] = {}
         self._edges: dict[tuple[str, str], AirflowEdge] = {}
         self._channels: dict[str, Channel] = {}
         self._version = 0
@@ -74,11 +185,38 @@ class AirflowGraph:
         previous = self._regions.get(region.region_id)
         if previous == region:
             return False
+        if previous is not None and previous.fan_id != region.fan_id:
+            raise RackThermError(
+                f"region fan cannot change via upsert: {region.region_id}; use replace_fan"
+            )
         if any(other.fan_id == region.fan_id and other.region_id != region.region_id for other in self._regions.values()):
             raise RackThermError(f"fan belongs to more than one region: {region.fan_id}")
         self._regions[region.region_id] = region
+        if previous is None:
+            self._deployments[region.region_id] = FanDeployment(region.fan_id, 1)
         self._version += 1
         return True
+
+    def replace_fan(self, region_id: str, new_fan_id: str) -> FanDeployment:
+        """Deploy a replacement device at a region's fan slot.
+
+        The business region keeps its identity and thermal contract; only the
+        device changes and its deployment generation advances.  Plans already
+        published against the previous generation stay pinned to it.
+        """
+        region = self._require_region(region_id)
+        if not new_fan_id:
+            raise RackThermError("replacement fan identity is required")
+        previous = self._deployments[region_id]
+        if new_fan_id == previous.device_id:
+            raise RackThermError(f"device is already deployed at region: {region_id}")
+        if any(other.fan_id == new_fan_id and other.region_id != region_id for other in self._regions.values()):
+            raise RackThermError(f"fan belongs to more than one region: {new_fan_id}")
+        self._regions[region_id] = replace(region, fan_id=new_fan_id)
+        deployment = FanDeployment(new_fan_id, previous.generation + 1)
+        self._deployments[region_id] = deployment
+        self._version += 1
+        return deployment
 
     def upsert_edge(self, edge: AirflowEdge) -> bool:
         self._require_region(edge.source)
@@ -122,28 +260,9 @@ class AirflowGraph:
         regions = dict(sorted(self._regions.items()))
         edges = tuple(sorted(self._edges.values(), key=lambda edge: (edge.source, edge.target)))
         channels = dict(sorted(self._channels.items()))
-        body = {
-            "version": self._version,
-            "regions": [
-                {
-                    "id": region.region_id, "rack": region.rack, "u": [region.u_min, region.u_max],
-                    "capacity": region.heat_capacity_j_per_c, "loss": region.thermal_loss_w_per_c,
-                    "limits": [region.max_inlet_c, region.max_outlet_c], "heat": region.device_heat_w,
-                    "fan": region.fan_id, "airflow": [region.min_airflow, region.max_airflow],
-                }
-                for region in regions.values()
-            ],
-            "edges": [
-                [edge.source, edge.target, edge.mixing_weight, edge.delay_s, edge.channel_id]
-                for edge in edges
-            ],
-            "channels": [
-                [channel.channel_id, channel.capacity, sorted(channel.region_weights.items())]
-                for channel in channels.values()
-            ],
-        }
-        identity = sha256(canonical_json(body).encode()).hexdigest()
-        return TopologySnapshot(self._version, regions, edges, channels, identity)
+        deployments = dict(sorted(self._deployments.items()))
+        identity = snapshot_identity(self._version, regions, edges, channels, deployments)
+        return TopologySnapshot(self._version, regions, edges, channels, identity, deployments)
 
     def _validate(self) -> None:
         if not self._regions:

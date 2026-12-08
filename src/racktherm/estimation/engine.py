@@ -56,6 +56,17 @@ class Estimator:
         self._revision = 0
         self._feedback_receipts: set[str] = set()
 
+    def adopt_topology(self, snapshot: TopologySnapshot) -> None:
+        """Rebind to a newer snapshot while keeping region memory.
+
+        Region memory is keyed by region identity, so it survives a location
+        rename or a fan replacement unchanged; only a changed region set would
+        orphan it, which is rejected.
+        """
+        if set(snapshot.regions) != set(self.snapshot.regions):
+            raise RackThermError("estimator adoption requires an identical region set")
+        self.snapshot = snapshot
+
     @property
     def revision(self) -> int:
         return self._revision

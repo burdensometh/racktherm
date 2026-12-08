@@ -42,6 +42,10 @@ class AirflowPlanner:
         self.snapshot = snapshot
         self.config = config or PlannerConfig()
 
+    def adopt_topology(self, snapshot: TopologySnapshot) -> None:
+        """Rebind to a newer snapshot (rename or replacement) for future plans."""
+        self.snapshot = snapshot
+
     def plan(
         self,
         estimates: Iterable[Estimate],
@@ -78,6 +82,7 @@ class AirflowPlanner:
                 after=targets[region_id],
                 reason=reasons[region_id],
                 channel_id=self._primary_channel(region_id),
+                target_generation=self.snapshot.deployments[region_id].generation,
             )
             for region_id in sorted(targets)
             if not math.isclose(float(current_airflow[region_id]), targets[region_id], abs_tol=1e-12)
@@ -88,7 +93,10 @@ class AirflowPlanner:
             "revision": max(item.revision for item in by_region.values()),
             "state_version": state_version,
             "created_at_s": created_at_s,
-            "actions": [(item.region_id, item.before, item.after) for item in actions],
+            "actions": [
+                (item.region_id, item.fan_id, item.target_generation, item.before, item.after)
+                for item in actions
+            ],
         }
         return Plan(
             plan_id=stable_id("plan", identity_body),

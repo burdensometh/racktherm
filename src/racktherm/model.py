@@ -212,6 +212,26 @@ class Channel:
 
 
 @dataclass(frozen=True, slots=True)
+class FanDeployment:
+    """The device currently deployed at a region's fan slot.
+
+    ``generation`` starts at one and advances by one on every replacement.
+    A business region can keep its identity, rack and thermal contract across
+    any number of replacements; the generation is what distinguishes the
+    physical device an action was pinned to from its successor.
+    """
+
+    device_id: str
+    generation: int = 1
+
+    def __post_init__(self) -> None:
+        if not self.device_id:
+            raise RackThermError("deployment device identity is required")
+        if self.generation < 1:
+            raise RackThermError("deployment generation must be positive")
+
+
+@dataclass(frozen=True, slots=True)
 class Action:
     region_id: str
     fan_id: str
@@ -219,16 +239,29 @@ class Action:
     after: float
     reason: str
     channel_id: str | None = None
+    target_generation: int = 1
 
     def __post_init__(self) -> None:
         if not self.region_id or not self.fan_id or not self.reason:
             raise RackThermError("action identity and reason are required")
         if not 0 <= self.before <= 1 or not 0 <= self.after <= 1:
             raise RackThermError("action airflow must lie in [0, 1]")
+        if self.target_generation < 1:
+            raise RackThermError("action target generation must be positive")
 
     @property
     def delta(self) -> float:
         return self.after - self.before
+
+    @property
+    def target(self) -> FanDeployment:
+        """The exact deployed device this action is bound to.
+
+        Pinning the deployment generation next to the fan identity keeps a
+        published plan from being reinterpreted onto a replacement device:
+        after a fan swap the pinned target no longer matches the deployment.
+        """
+        return FanDeployment(self.fan_id, self.target_generation)
 
 
 @dataclass(frozen=True, slots=True)
