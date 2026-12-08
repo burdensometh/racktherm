@@ -1,0 +1,15 @@
+{
+  "version": 7,
+  "regions": [
+    {"region_id":"rack-a-low","rack":"rack-a","u_min":1,"u_max":21,"heat_capacity_j_per_c":120000,"thermal_loss_w_per_c":45,"max_inlet_c":27,"max_outlet_c":38,"device_heat_w":1800,"fan_id":"fan-a-low","min_airflow":0.2,"max_airflow":1.0},
+    {"region_id":"rack-a-high","rack":"rack-a","u_min":21,"u_max":43,"heat_capacity_j_per_c":105000,"thermal_loss_w_per_c":40,"max_inlet_c":27,"max_outlet_c":44,"device_heat_w":2100,"fan_id":"fan-a-high","min_airflow":0.2,"max_airflow":1.0},
+    {"region_id":"rack-b-low","rack":"rack-b","u_min":1,"u_max":21,"heat_capacity_j_per_c":130000,"thermal_loss_w_per_c":50,"max_inlet_c":28,"max_outlet_c":39,"device_heat_w":1600,"fan_id":"fan-b-low","min_airflow":0.2,"max_airflow":1.0}
+  ],
+  "channels": [
+    {"channel_id":"cold-aisle-1","capacity":1.6,"region_weights":{"rack-a-low":1.0,"rack-a-high":1.0,"rack-b-low":0.5}}
+  ],
+  "edges": [
+    {"source":"rack-a-low","target":"rack-a-high","mixing_weight":0.25,"delay_s":10,"channel_id":"cold-aisle-1"},
+    {"source":"rack-a-high","target":"rack-b-low","mixing_weight":0.1,"delay_s":15,"channel_id":"cold-aisle-1"}
+  ]
+}
