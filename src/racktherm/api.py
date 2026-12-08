@@ -9,7 +9,10 @@ from typing import Any, Iterable, Mapping
 
 from .estimation import Estimator, EstimatorConfig
 from .execution import ExecutionConfig, SimulationExecutor
-from .model import Channel, Estimate, Observation, Plan, RackThermError, Receipt, Region, VerificationReport, to_dict
+from .model import (
+    BoundaryReceipt, Channel, Estimate, Observation, Plan, RackThermError, Receipt, Region,
+    VerificationReport, to_dict,
+)
 from .policy import AirflowPlanner, PlannerConfig
 from .sensing import ObservationJournal, SensorRegistry, decode_layout, decode_observation
 from .topology import AirflowEdge, AirflowGraph, ProjectionIndex, TopologySnapshot
@@ -50,11 +53,24 @@ def topology_from_document(document: Mapping[str, Any]) -> TopologySnapshot:
 
 
 @dataclass(slots=True)
+class RollbackOutcome:
+    """Closed-loop rollback evidence: constrained plan, execution receipt, boundary."""
+
+    rollback_plan: Plan
+    rollback_receipt: Receipt
+    boundary: BoundaryReceipt
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_dict(self)
+
+
+@dataclass(slots=True)
 class WorkflowResult:
     estimates: tuple[Estimate, ...]
     plan: Plan
     receipt: Receipt
     verification: VerificationReport
+    rollback: RollbackOutcome | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return to_dict(self)
@@ -159,6 +175,34 @@ class RackThermService:
             self._last_estimates, plan, receipt, self.executor.state.copy_airflow(), now_s=now_s
         )
 
+    def rollback_and_verify(self, plan_id: str, receipt_id: str, *, now_s: float) -> RollbackOutcome:
+        """Close the rollback loop for a plan whose verification failed.
+
+        The rollback plan is rebuilt from the actual receipt state, executed
+        under the same version and shared-channel constraints as any plan,
+        and the rolled-back state is re-verified with the independent
+        forward model, yielding the post-rollback boundary receipt.
+        """
+        try:
+            plan = self._plans[plan_id]
+            receipt = self._receipts[receipt_id]
+        except KeyError as exc:
+            raise RackThermError(f"unknown plan or receipt: {exc.args[0]}") from exc
+        if not self._last_estimates:
+            raise RackThermError("rollback verification requires the plan's estimate window")
+        rollback_plan = self.verifier.rollback_plan(
+            plan, receipt, self.executor.state.copy_airflow(), now_s=now_s
+        )
+        rollback_receipt = self.executor.execute_rollback(plan, receipt, rollback_plan, now_s=now_s)
+        boundary = self.verifier.verify_rollback(
+            self._last_estimates, plan, receipt, rollback_plan, rollback_receipt,
+            self.executor.state.copy_airflow(), now_s=now_s,
+        )
+        feedback = {item.action.region_id: item.action.delta for item in rollback_receipt.applied}
+        if feedback:
+            self.estimator.apply_execution_feedback(rollback_receipt.receipt_id, feedback)
+        return RollbackOutcome(rollback_plan, rollback_receipt, boundary)
+
     def run_window(
         self,
         *,
@@ -166,12 +210,16 @@ class RackThermService:
         end_s: float,
         now_s: float,
         fail_after: int | None = None,
+        rollback_on_failure: bool = True,
     ) -> WorkflowResult:
         estimates = self.estimate(start_s=start_s, end_s=end_s)
         plan = self.create_plan(now_s=now_s)
         receipt = self.execute(plan.plan_id, now_s=now_s, fail_after=fail_after)
         verification = self.verify(plan.plan_id, receipt.receipt_id, now_s=now_s)
-        return WorkflowResult(estimates, plan, receipt, verification)
+        rollback = None
+        if rollback_on_failure and verification.rollback is not None:
+            rollback = self.rollback_and_verify(plan.plan_id, receipt.receipt_id, now_s=now_s)
+        return WorkflowResult(estimates, plan, receipt, verification, rollback)
 
     def status(self) -> dict[str, Any]:
         return {

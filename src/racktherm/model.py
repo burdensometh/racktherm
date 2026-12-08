@@ -303,6 +303,40 @@ class VerificationReport:
         return tuple(item for item in self.constraints if not item.passed)
 
 
+@dataclass(frozen=True, slots=True)
+class BoundaryReceipt:
+    """Post-rollback boundary evidence from the independent forward model.
+
+    A boundary receipt closes the rollback loop.  It records which rollback
+    plan and execution receipt produced the rolled-back state, proves that
+    every applied action's original baseline was restored and that actions
+    the receipt never applied were left untouched, and reports the
+    forward-predicted thermal and shared-channel boundaries of the
+    rolled-back state.
+    """
+
+    boundary_id: str
+    plan_id: str
+    receipt_id: str
+    rollback_plan_id: str
+    rollback_receipt_id: str
+    status: VerificationStatus
+    constraints: tuple[ConstraintResult, ...]
+    predicted_temperatures: Mapping[str, tuple[float, ...]]
+    airflow: Mapping[str, float]
+    independent_model: str
+    created_at_s: float
+
+    def __post_init__(self) -> None:
+        if not self.boundary_id or not self.rollback_plan_id or not self.rollback_receipt_id:
+            raise RackThermError("boundary receipt requires its rollback identities")
+        require_finite("created_at_s", self.created_at_s)
+
+    @property
+    def failures(self) -> tuple[ConstraintResult, ...]:
+        return tuple(item for item in self.constraints if not item.passed)
+
+
 def to_dict(value: Any) -> Any:
     """Convert public dataclasses and enums into JSON-compatible values."""
     if isinstance(value, Enum):

@@ -3,6 +3,7 @@
 from .api import RackThermService
 from .model import (
     Action,
+    BoundaryReceipt,
     Estimate,
     Observation,
     Plan,
@@ -14,7 +15,7 @@ from .model import (
 )
 
 __all__ = [
-    "Action", "Estimate", "Observation", "Plan", "Position", "Receipt",
+    "Action", "BoundaryReceipt", "Estimate", "Observation", "Plan", "Position", "Receipt",
     "Region", "Sensor", "VerificationReport", "RackThermService",
 ]
 

@@ -284,6 +284,119 @@ class VerificationTests(unittest.TestCase):
         self.assertTrue(any(item.constraint.startswith("channel-capacity") and not item.passed for item in report.constraints))
 
 
+class ClosedLoopRollbackTests(unittest.TestCase):
+    def _service(self, airflow):
+        _, snapshot = graph_fixture()
+        return RackThermService(snapshot, registry_fixture(), initial_airflow=airflow)
+
+    def _ingest_hot_window(self, service, outlet_c=40.0):
+        observations = []
+        for inlet_id, outlet_id in (("ai", "ao"), ("bi", "bo"), ("ci", "co")):
+            observations.append(Observation(inlet_id, 1, 10, 10, 25.0))
+            observations.append(Observation(outlet_id, 1, 10, 10, outlet_c))
+        service.ingest(observations)
+
+    def test_closed_loop_restores_baselines_and_leaves_unapplied_actions_untouched(self):
+        service = self._service({"a": 0.4, "b": 0.4, "c": 0.4})
+        self._ingest_hot_window(service)
+        service.estimate(start_s=0, end_s=60)
+        plan = service.create_plan(now_s=60)
+        self.assertEqual({item.region_id for item in plan.actions}, {"a", "b", "c"})
+        receipt = service.execute(plan.plan_id, now_s=61, fail_after=2)
+        self.assertEqual(receipt.status, PlanStatus.PARTIAL)
+        report = service.verify(plan.plan_id, receipt.receipt_id, now_s=62)
+        self.assertEqual(report.status, VerificationStatus.FAIL)
+        self.assertIsNotNone(report.rollback)
+        outcome = service.rollback_and_verify(plan.plan_id, receipt.receipt_id, now_s=63)
+        # The rollback executed from the actual receipt state and restored
+        # every applied action's original baseline.
+        self.assertEqual(outcome.rollback_receipt.status, PlanStatus.ROLLED_BACK)
+        self.assertEqual(service.executor.state.copy_airflow(), {"a": 0.4, "b": 0.4, "c": 0.4})
+        # The action that was never applied is not part of the rollback.
+        self.assertEqual({item.region_id for item in outcome.rollback_plan.actions}, {"a", "b"})
+        boundary = outcome.boundary
+        self.assertEqual(boundary.independent_model, ForwardVerifier.MODEL_ID)
+        self.assertEqual(boundary.rollback_receipt_id, outcome.rollback_receipt.receipt_id)
+        baselines = {item.region_id: item.passed for item in boundary.constraints if item.constraint == "rollback-baseline"}
+        self.assertEqual(baselines, {"a": True, "b": True})
+        untouched = {item.region_id: item.passed for item in boundary.constraints if item.constraint == "rollback-untouched"}
+        self.assertEqual(untouched, {"c": True})
+        self.assertTrue(any(item.constraint == "rollback-receipt-completeness" and item.passed for item in boundary.constraints))
+        self.assertTrue(all(item.passed for item in boundary.constraints if item.constraint.startswith("channel-capacity")))
+        # The thermal boundary is reported honestly: the restored baseline
+        # is still too hot, so the boundary receipt cannot claim safety.
+        self.assertEqual(boundary.status, VerificationStatus.FAIL)
+        self.assertTrue(any(item.constraint == "outlet-temperature" and not item.passed for item in boundary.constraints))
+        self.assertTrue(boundary.predicted_temperatures["a"])
+        # Repeating the closed loop is an idempotent replay, not a new change.
+        replay = service.rollback_and_verify(plan.plan_id, receipt.receipt_id, now_s=64)
+        self.assertTrue(replay.rollback_receipt.idempotent_replay)
+        self.assertEqual(replay.rollback_receipt.receipt_id, outcome.rollback_receipt.receipt_id)
+
+    def test_rollback_plan_is_bound_by_shared_channel_capacity(self):
+        _, snapshot = graph_fixture()
+        executor = SimulationExecutor(snapshot, {"a": 0.8, "b": 0.6, "c": 0.6})
+        estimates = estimate_fixture(snapshot, outlet=(60, 60, 60))
+        action = Action("a", "fa", 0.8, 0.6, "manual reduction")
+        plan = Plan("manual-plan", snapshot.version, 1, 0, 60, (action,), 0.0, True,
+                    baseline_airflow={"a": 0.8, "b": 0.6, "c": 0.6})
+        receipt = executor.execute(plan, now_s=61)
+        self.assertEqual(receipt.status, PlanStatus.APPLIED)
+        verifier = ForwardVerifier(snapshot)
+        report = verifier.verify(estimates, plan, receipt, executor.state.copy_airflow(), now_s=62)
+        self.assertEqual(report.status, VerificationStatus.FAIL)
+        rollback = report.rollback
+        self.assertIsNotNone(rollback)
+        # Restoring the baseline would exceed the shared channel, so the
+        # rollback plan itself carries the capacity violation.
+        self.assertFalse(rollback.feasible)
+        self.assertIn("channel-capacity:shared", rollback.violations)
+        # The executor enforces the same constraint instead of applying it.
+        rejected = executor.execute_rollback(plan, receipt, rollback, now_s=63)
+        self.assertEqual(rejected.status, PlanStatus.REJECTED)
+        self.assertEqual(executor.state.copy_airflow(), {"a": 0.6, "b": 0.6, "c": 0.6})
+        boundary = verifier.verify_rollback(
+            estimates, plan, receipt, rollback, rejected, executor.state.copy_airflow(), now_s=64
+        )
+        self.assertEqual(boundary.status, VerificationStatus.FAIL)
+        self.assertTrue(any(
+            item.constraint == "rollback-receipt-completeness" and not item.passed
+            for item in boundary.constraints
+        ))
+        self.assertTrue(any(
+            item.constraint == "rollback-baseline" and item.region_id == "a" and not item.passed
+            for item in boundary.constraints
+        ))
+
+    def test_rollback_plan_is_bound_to_the_receipt_state_version(self):
+        _, snapshot = graph_fixture()
+        executor = SimulationExecutor(snapshot, {"a": 0.4, "b": 0.4, "c": 0.4})
+        estimates = estimate_fixture(snapshot, outlet=(60, 60, 60))
+        plan = AirflowPlanner(snapshot).plan(
+            estimates, executor.state.copy_airflow(), state_version=0, created_at_s=60
+        )
+        receipt = executor.execute(plan, now_s=61)
+        self.assertEqual(receipt.status, PlanStatus.APPLIED)
+        verifier = ForwardVerifier(snapshot)
+        report = verifier.verify(estimates, plan, receipt, executor.state.copy_airflow(), now_s=62)
+        self.assertIsNotNone(report.rollback)
+        executor.state.version += 1  # the state moved after the receipt was issued
+        rejected = executor.execute_rollback(plan, receipt, report.rollback, now_s=63)
+        self.assertEqual(rejected.status, PlanStatus.REJECTED)
+        self.assertIn("stale", rejected.rejected_reason)
+        self.assertEqual(executor.state.copy_airflow(), {"a": 0.6, "b": 0.6, "c": 0.6})
+
+    def test_run_window_closes_the_rollback_loop_on_failure(self):
+        service = self._service({"a": 0.4, "b": 0.4, "c": 0.4})
+        self._ingest_hot_window(service)
+        result = service.run_window(start_s=0, end_s=60, now_s=60, fail_after=2)
+        self.assertEqual(result.verification.status, VerificationStatus.FAIL)
+        self.assertIsNotNone(result.rollback)
+        self.assertEqual(result.rollback.rollback_receipt.status, PlanStatus.ROLLED_BACK)
+        self.assertEqual(service.executor.state.copy_airflow(), {"a": 0.4, "b": 0.4, "c": 0.4})
+        json.dumps(result.to_dict())
+
+
 class EndToEndTests(unittest.TestCase):
     def test_sample_workflow_is_json_serializable(self):
         service = RackThermService.from_documents(

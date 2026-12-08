@@ -1,4 +1,10 @@
-"""Independent forward thermal response and constraint verification."""
+"""Independent forward thermal response and constraint verification.
+
+The verifier also closes the rollback loop: it builds rollback plans that
+are themselves checked against topology-version and shared-channel
+constraints, and once a rollback has been executed it issues a post-rollback
+boundary receipt from the same independent model.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +14,7 @@ from typing import Iterable, Mapping
 
 from racktherm.model import (
     Action,
+    BoundaryReceipt,
     ConstraintResult,
     Estimate,
     Plan,
@@ -37,7 +44,12 @@ class ForwardConfig:
 
 
 class ForwardVerifier:
-    """Verify executed effects without reusing planner scoring logic."""
+    """Verify executed effects without reusing planner scoring logic.
+
+    The same independent model also produces the evidence for recovery: a
+    constraint-checked rollback plan before execution, and a boundary
+    receipt over the rolled-back state after execution.
+    """
 
     MODEL_ID = "racktherm-independent-euler-v1"
 
@@ -103,7 +115,7 @@ class ForwardVerifier:
             status = VerificationStatus.INDETERMINATE
         else:
             status = VerificationStatus.PASS
-        rollback = self._rollback_plan(plan, receipt, airflow_after, now_s) if failures and receipt.applied else None
+        rollback = self.rollback_plan(plan, receipt, airflow_after, now_s=now_s) if failures and receipt.applied else None
         identity_body = {
             "plan": plan.plan_id,
             "receipt": receipt.receipt_id,
@@ -186,13 +198,24 @@ class ForwardVerifier:
             ))
         return result
 
-    def _rollback_plan(
+    def rollback_plan(
         self,
         plan: Plan,
         receipt: Receipt,
         airflow_after: Mapping[str, float],
+        *,
         now_s: float,
     ) -> Plan:
+        """Build a rollback plan from the actual receipt state.
+
+        Every action the receipt applied is reversed to its original
+        baseline; actions the receipt never applied are not touched.  The
+        plan is itself assessed against the topology version and the shared
+        channel capacities, so an unsafe rollback is marked infeasible
+        instead of being silently proposed.
+        """
+        if receipt.plan_id != plan.plan_id:
+            raise RackThermError("receipt and plan identity differ")
         applied = {item.action.region_id: item.action for item in receipt.applied}
         actions: list[Action] = []
         for region_id in sorted(applied):
@@ -206,6 +229,7 @@ class ForwardVerifier:
                 reason=f"verification rollback for {plan.plan_id}",
                 channel_id=action.channel_id,
             ))
+        violations = self._rollback_violations(plan, actions, airflow_after)
         body = {"failed": plan.plan_id, "receipt": receipt.receipt_id, "actions": [(a.region_id, a.after) for a in actions]}
         return Plan(
             plan_id=stable_id("rollback", body),
@@ -215,6 +239,138 @@ class ForwardVerifier:
             created_at_s=now_s,
             actions=tuple(actions),
             objective=0.0,
-            feasible=True,
+            feasible=not violations,
+            violations=tuple(violations),
             baseline_airflow=dict(airflow_after),
         )
+
+    def verify_rollback(
+        self,
+        estimates: Iterable[Estimate],
+        plan: Plan,
+        receipt: Receipt,
+        rollback_plan: Plan,
+        rollback_receipt: Receipt,
+        airflow_after: Mapping[str, float],
+        *,
+        now_s: float,
+    ) -> BoundaryReceipt:
+        """Issue the post-rollback boundary receipt from the actual state.
+
+        The rolled-back state is re-simulated with the independent forward
+        model, so the receipt proves (or disproves) that the thermal
+        response and the shared channels are safe after recovery, alongside
+        the restoration of every applied action's baseline.
+        """
+        by_region = {item.region_id: item for item in estimates}
+        if set(by_region) != set(self.snapshot.regions):
+            raise RackThermError("rollback verification requires one estimate per region")
+        if set(airflow_after) != set(self.snapshot.regions):
+            raise RackThermError("rollback verification airflow must cover every region")
+        if receipt.plan_id != plan.plan_id:
+            raise RackThermError("receipt and plan identity differ")
+        if rollback_receipt.plan_id != rollback_plan.plan_id:
+            raise RackThermError("rollback receipt and rollback plan identity differ")
+        constraints: list[ConstraintResult] = []
+        applied = {item.action.region_id: item.action for item in receipt.applied}
+        rolled = {item.action.region_id for item in rollback_receipt.applied}
+        receipt_ok = rollback_receipt.status == PlanStatus.ROLLED_BACK and rolled == set(applied)
+        constraints.append(ConstraintResult(
+            constraint="rollback-receipt-completeness",
+            passed=receipt_ok,
+            region_id=None,
+            observed=f"{rollback_receipt.status.value}:{','.join(sorted(rolled))}",
+            limit=f"rolled_back:{','.join(sorted(applied))}",
+            detail="rollback must reverse exactly the regions the execution receipt applied",
+        ))
+        for region_id in sorted(applied):
+            baseline = plan.baseline_airflow.get(region_id, applied[region_id].before)
+            observed = airflow_after[region_id]
+            constraints.append(ConstraintResult(
+                constraint="rollback-baseline",
+                passed=math.isclose(observed, baseline, abs_tol=1e-12),
+                region_id=region_id,
+                observed=observed,
+                limit=baseline,
+                detail="applied action's original baseline must be restored in the rolled-back state",
+            ))
+        for action in plan.actions:
+            if action.region_id in applied:
+                continue
+            baseline = plan.baseline_airflow.get(action.region_id, action.before)
+            observed = airflow_after[action.region_id]
+            constraints.append(ConstraintResult(
+                constraint="rollback-untouched",
+                passed=math.isclose(observed, baseline, abs_tol=1e-12),
+                region_id=action.region_id,
+                observed=observed,
+                limit=baseline,
+                detail="region was never applied; the rollback must not alter it",
+            ))
+        predicted = self._simulate(by_region, airflow_after)
+        for region_id, series in predicted.items():
+            region = self.snapshot.regions[region_id]
+            peak = max(series)
+            constraints.append(ConstraintResult(
+                constraint="outlet-temperature",
+                passed=peak <= region.max_outlet_c + 1e-9,
+                region_id=region_id,
+                observed=peak,
+                limit=region.max_outlet_c,
+                detail="maximum independent forward-predicted outlet temperature after rollback",
+            ))
+            final = series[-1]
+            constraints.append(ConstraintResult(
+                constraint="finite-response",
+                passed=math.isfinite(final),
+                region_id=region_id,
+                observed=final,
+                limit="finite",
+                detail="post-rollback forward state must remain numerically finite",
+            ))
+        constraints.extend(self._verify_channels(airflow_after))
+        status = VerificationStatus.PASS if all(item.passed for item in constraints) else VerificationStatus.FAIL
+        identity_body = {
+            "plan": plan.plan_id,
+            "receipt": receipt.receipt_id,
+            "rollback_plan": rollback_plan.plan_id,
+            "rollback_receipt": rollback_receipt.receipt_id,
+            "model": self.MODEL_ID,
+            "constraints": [(item.constraint, item.region_id, item.passed, item.observed) for item in constraints],
+        }
+        return BoundaryReceipt(
+            boundary_id=stable_id("boundary", identity_body),
+            plan_id=plan.plan_id,
+            receipt_id=receipt.receipt_id,
+            rollback_plan_id=rollback_plan.plan_id,
+            rollback_receipt_id=rollback_receipt.receipt_id,
+            status=status,
+            constraints=tuple(constraints),
+            predicted_temperatures={key: tuple(value) for key, value in predicted.items()},
+            airflow=dict(sorted(airflow_after.items())),
+            independent_model=self.MODEL_ID,
+            created_at_s=now_s,
+        )
+
+    def _rollback_violations(
+        self,
+        plan: Plan,
+        actions: Iterable[Action],
+        airflow_after: Mapping[str, float],
+    ) -> list[str]:
+        violations: list[str] = []
+        if plan.topology_version != self.snapshot.version:
+            violations.append("topology-version-stale")
+        candidate = dict(airflow_after)
+        for action in actions:
+            candidate[action.region_id] = action.after
+            region = self.snapshot.regions.get(action.region_id)
+            if region is None:
+                violations.append(f"unknown-region:{action.region_id}")
+            elif not region.min_airflow <= action.after <= region.max_airflow:
+                violations.append(f"region-airflow-bounds:{action.region_id}")
+        for channel in sorted(self.snapshot.channels.values(), key=lambda item: item.channel_id):
+            demand = math.fsum(candidate[region] * weight for region, weight in channel.region_weights.items())
+            if demand > channel.capacity + 1e-12:
+                violations.append(f"channel-capacity:{channel.channel_id}")
+        return sorted(set(violations))

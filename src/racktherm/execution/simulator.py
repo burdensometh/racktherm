@@ -164,6 +164,65 @@ class SimulationExecutor:
                 tuple(reversed_actions), now_s, None,
             )
 
+    def execute_rollback(self, plan: Plan, receipt: Receipt, rollback_plan: Plan, *, now_s: float) -> Receipt:
+        """Execute a verification rollback plan under the same constraints as any plan.
+
+        The rollback plan is validated against the live state — topology
+        version, state version, action baselines, step limit, region bounds
+        and shared channel capacity — before anything is applied.  It must
+        restore exactly the regions the receipt applied, each to its
+        original baseline; regions the receipt never applied are left
+        untouched.  A constraint violation produces a rejected receipt and
+        no state change.
+        """
+        with self._lock:
+            if receipt.plan_id != plan.plan_id:
+                raise RackThermError("receipt does not belong to plan")
+            if receipt.status not in {PlanStatus.APPLIED, PlanStatus.PARTIAL}:
+                raise RackThermError("only applied or partial plans can be rolled back")
+            applied = {item.action.region_id: item.action for item in receipt.applied}
+            rollback_actions = {action.region_id: action for action in rollback_plan.actions}
+            if set(rollback_actions) != set(applied):
+                raise RackThermError("rollback plan must restore exactly the regions the receipt applied")
+            for region_id, action in rollback_actions.items():
+                baseline = plan.baseline_airflow.get(region_id, applied[region_id].before)
+                if not math.isclose(action.after, baseline, abs_tol=1e-12):
+                    raise RackThermError(f"rollback does not restore the original baseline: {region_id}")
+            previous_receipt = self.state.applied_plans.get(rollback_plan.plan_id)
+            if previous_receipt is not None:
+                return Receipt(
+                    receipt_id=previous_receipt.receipt_id,
+                    plan_id=previous_receipt.plan_id,
+                    status=previous_receipt.status,
+                    state_version_before=previous_receipt.state_version_before,
+                    state_version_after=previous_receipt.state_version_after,
+                    applied=previous_receipt.applied,
+                    rejected_reason=previous_receipt.rejected_reason,
+                    idempotent_replay=True,
+                    completed_at_s=now_s,
+                )
+            rejection = self._validate_plan(rollback_plan)
+            if rejection:
+                rejected = self._receipt(
+                    rollback_plan, PlanStatus.REJECTED, self.state.version, self.state.version, (), now_s, rejection,
+                )
+                self.state.applied_plans[rollback_plan.plan_id] = rejected
+                return rejected
+            before_version = self.state.version
+            reversed_actions: list[AppliedAction] = []
+            for action in rollback_plan.actions:
+                self._apply_action(action, rollback_plan)
+                reversed_actions.append(AppliedAction(action, now_s, len(reversed_actions)))
+            self.state.version += len(reversed_actions)
+            self.state.inflight_plans.pop(plan.plan_id, None)
+            self.state.applied_plans.pop(plan.plan_id, None)
+            result = self._receipt(
+                rollback_plan, PlanStatus.ROLLED_BACK, before_version, self.state.version,
+                tuple(reversed_actions), now_s, None,
+            )
+            self.state.applied_plans[rollback_plan.plan_id] = result
+            return result
+
     def _validate_plan(self, plan: Plan) -> str | None:
         if not plan.feasible:
             return "infeasible plan cannot execute"
